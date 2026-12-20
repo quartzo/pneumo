@@ -1,7 +1,8 @@
-// Package tower implements the node manager, the Tower control actor and the
-// gateway for external observer actors. Supervision itself lives in
-// pkg/supervisor: this package starts the root supervisor and does not decide
-// restarts.
+// Package tower implements the node manager and the Tower control actor.
+// Supervision itself lives in pkg/supervisor: each root supervisor is an
+// independent application; this package starts/stops all roots and exposes
+// the Tower actor on the node's normal actor transport. There is no separate
+// Tower listener or control endpoint.
 package tower
 
 import (
@@ -18,6 +19,11 @@ import (
 	"pneumo/pkg/supervisor"
 	"pneumo/pkg/transport"
 )
+
+// towerActorName is the well-known name under which the Tower system actor is
+// registered in the node's normal name registry. Clients resolve this name to
+// the Tower ActorRef; there is no dedicated control port.
+const towerActorName = "__tower"
 
 type Options struct {
 	Config    *Config
@@ -38,11 +44,11 @@ type Tower struct {
 	logger    *slog.Logger
 	now       func() time.Time
 	store     *supervisor.ViewStore
-	rootSpec  *supervisor.Spec
+	rootSpecs []*supervisor.Spec
 
 	bootMu  sync.Mutex
 	booted  bool
-	root    *supervisor.Handle
+	roots   []*supervisor.Handle
 	closing sync.Once
 
 	// System actor that serves GetTree and forwards lifecycle events.
@@ -82,7 +88,7 @@ func New(opts Options) (*Tower, error) {
 		metrics = actor.NoopMetrics{}
 	}
 
-	root, err := buildSupervisorTree(cfg, opts.Runtime, opts.Factories)
+	rootSpecs, err := buildSupervisorTree(cfg, opts.Runtime, opts.Factories)
 	if err != nil {
 		return nil, err
 	}
@@ -96,20 +102,19 @@ func New(opts Options) (*Tower, error) {
 		logger:    logger,
 		now:       now,
 		store:     supervisor.NewViewStore(),
-		rootSpec:  root,
+		rootSpecs: rootSpecs,
 	}
 	t.startAPIActor()
+	t.rt.AddPeerDownHook(t.dropPeerObservers)
 	return t, nil
 }
 
-// buildSupervisorTree converts the declarative TOML hierarchy into immutable
-// supervisor specs. Supervisors own their children; the node manager only
-// starts the root.
-func buildSupervisorTree(cfg *Config, rt *actor.Runtime, factories map[string]actor.Factory) (*supervisor.Spec, error) {
+// buildSupervisorTree converts the declarative TOML forest into immutable
+// supervisor specs. Every supervisor with an empty parent is the root of an
+// independent application. The node manager only starts those roots.
+func buildSupervisorTree(cfg *Config, rt *actor.Runtime, factories map[string]actor.Factory) ([]*supervisor.Spec, error) {
 	supSpecs := make(map[string]*supervisor.Spec, len(cfg.Supervisors))
-	supCfgs := make(map[string]SupervisorConfig, len(cfg.Supervisors))
 	for _, sc := range cfg.Supervisors {
-		supCfgs[sc.ID] = sc
 		supSpecs[sc.ID] = &supervisor.Spec{
 			ID:          sc.ID,
 			Strategy:    sc.Strategy,
@@ -160,11 +165,11 @@ func buildSupervisorTree(cfg *Config, rt *actor.Runtime, factories map[string]ac
 		}
 	}
 
-	var root *supervisor.Spec
+	var roots []*supervisor.Spec
 	for _, sc := range cfg.Supervisors {
 		spec := supSpecs[sc.ID]
 		if sc.Parent == "" {
-			root = spec
+			roots = append(roots, spec)
 			continue
 		}
 		parent := supSpecs[sc.Parent]
@@ -174,16 +179,14 @@ func buildSupervisorTree(cfg *Config, rt *actor.Runtime, factories map[string]ac
 			Supervisor: spec,
 		})
 	}
-	if root == nil {
-		// A node with no actors and no supervisors is allowed; use a synthetic
-		// empty one-shot root so Boot/Shutdown have a uniform handle.
-		root = &supervisor.Spec{ID: cfg.NodeID + "-root", Strategy: supervisor.StrategyOneForOne, MaxRestarts: 0, Window: time.Second}
+	for _, root := range roots {
+		prepareTree(root, root.ID)
 	}
-	sortChildren(root)
-	return root, nil
+	return roots, nil
 }
 
-func sortChildren(spec *supervisor.Spec) {
+func prepareTree(spec *supervisor.Spec, applicationID string) {
+	spec.ApplicationID = applicationID
 	sort.Slice(spec.Children, func(i, j int) bool {
 		if spec.Children[i].Order != spec.Children[j].Order {
 			return spec.Children[i].Order < spec.Children[j].Order
@@ -192,7 +195,7 @@ func sortChildren(spec *supervisor.Spec) {
 	})
 	for _, child := range spec.Children {
 		if child.Supervisor != nil {
-			sortChildren(child.Supervisor)
+			prepareTree(child.Supervisor, applicationID)
 		}
 	}
 }
@@ -200,9 +203,10 @@ func sortChildren(spec *supervisor.Spec) {
 // Bus returns the Tower event bus, primarily for tests and embedded callers.
 func (t *Tower) Bus() *observability.EventBus { return t.bus }
 
-// Boot starts the root supervisor. The root starts its children (and nested
-// supervisors) in order; all restart decisions happen inside supervisor
-// actors, not here.
+// Boot starts every configured application (root supervisor) concurrently.
+// Applications are independent: a root that fails to start is logged and does
+// not prevent the others from running. If every configured root fails, Boot
+// returns the first error.
 func (t *Tower) Boot(ctx context.Context) error {
 	t.bootMu.Lock()
 	defer t.bootMu.Unlock()
@@ -212,46 +216,82 @@ func (t *Tower) Boot(ctx context.Context) error {
 
 	bootCtx, cancelBoot := context.WithTimeout(ctx, t.cfg.BootTimeout.Duration)
 	defer cancelBoot()
-	root, err := supervisor.Spawn(t.rootSpec, supervisor.Options{
-		Runtime:      t.rt,
-		Metrics:      t.metrics,
-		Logger:       t.logger,
-		Store:        t.store,
-		BootTimeout:  t.cfg.BootTimeout.Duration,
-		DrainTimeout: t.cfg.DrainTimeout.Duration,
-		Now:          t.now,
-		OnActorStarted: func(v supervisor.ActorView) {
-			t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_ActorStarted{
-				ActorStarted: &towerpb.ActorStarted{
-					ActorId:   uint64(v.ActorID),
-					ActorName: v.ActorName,
-					ActorType: v.ActorType,
-					NodeId:    v.NodeID,
-					Epoch:     v.Epoch,
-				},
-			}})
-		},
-		OnActorDown: func(v supervisor.ActorView, reason string) {
-			t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_ActorDown{
-				ActorDown: &towerpb.ActorDownEvent{
-					ActorId:   uint64(v.ActorID),
-					ActorName: v.ActorName,
-					ActorType: v.ActorType,
-					NodeId:    v.NodeID,
-					Epoch:     v.Epoch,
-					Reason:    reason,
-				},
-			}})
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("tower: spawn root supervisor: %w", err)
+
+	type result struct {
+		handle *supervisor.Handle
+		err    error
 	}
-	if err := root.Start(bootCtx); err != nil {
-		_ = root.Stop(context.Background())
-		return fmt.Errorf("tower: start root supervisor: %w", err)
+	results := make([]result, len(t.rootSpecs))
+	var wg sync.WaitGroup
+	for i, spec := range t.rootSpecs {
+		root, err := supervisor.Spawn(spec, supervisor.Options{
+			Runtime:      t.rt,
+			Metrics:      t.metrics,
+			Logger:       t.logger,
+			Store:        t.store,
+			BootTimeout:  t.cfg.BootTimeout.Duration,
+			DrainTimeout: t.cfg.DrainTimeout.Duration,
+			Now:          t.now,
+			OnActorStarted: func(v supervisor.ActorView) {
+				t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_ActorStarted{
+					ActorStarted: &towerpb.ActorStarted{
+						ApplicationId: v.ApplicationID,
+						ActorId:       uint64(v.ActorID),
+						ActorName:     v.ActorName,
+						ActorType:     v.ActorType,
+						NodeId:        v.NodeID,
+						Epoch:         v.Epoch,
+					},
+				}})
+			},
+			OnActorDown: func(v supervisor.ActorView, reason string) {
+				t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_ActorDown{
+					ActorDown: &towerpb.ActorDownEvent{
+						ApplicationId: v.ApplicationID,
+						ActorId:       uint64(v.ActorID),
+						ActorName:     v.ActorName,
+						ActorType:     v.ActorType,
+						NodeId:        v.NodeID,
+						Epoch:         v.Epoch,
+						Reason:        reason,
+					},
+				}})
+			},
+		})
+		if err != nil {
+			results[i].err = err
+			continue
+		}
+		results[i].handle = root
+		wg.Add(1)
+		go func(idx int, h *supervisor.Handle) {
+			defer wg.Done()
+			results[idx].err = h.Start(bootCtx)
+		}(i, root)
 	}
-	t.root = root
+	wg.Wait()
+
+	var started []*supervisor.Handle
+	var firstErr error
+	for i, res := range results {
+		if res.err != nil {
+			t.logger.Error("application failed to start", "application", t.rootSpecs[i].ID, "err", res.err)
+			if firstErr == nil {
+				firstErr = res.err
+			}
+			if res.handle != nil {
+				_ = res.handle.Stop(context.Background())
+			}
+			continue
+		}
+		if res.handle != nil {
+			started = append(started, res.handle)
+		}
+	}
+	if len(t.rootSpecs) > 0 && len(started) == 0 {
+		return fmt.Errorf("tower: no application started: %w", firstErr)
+	}
+	t.roots = started
 	t.booted = true
 
 	t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_TransportMode{
@@ -265,22 +305,34 @@ func (t *Tower) Boot(ctx context.Context) error {
 	return nil
 }
 
+// Run boots the local applications and blocks until ctx is canceled, then
+// performs graceful shutdown. It does not open any control listener.
+func (t *Tower) Run(ctx context.Context) error {
+	if err := t.Boot(ctx); err != nil {
+		t.Shutdown()
+		return err
+	}
+	<-ctx.Done()
+	t.Shutdown()
+	return nil
+}
+
 func (t *Tower) publish(ev *towerpb.TowerEvent) {
 	t.bus.Publish(ev)
 	t.enqueueTowerEvent(ev)
 }
 
-// Shutdown asks the root supervisor to stop its subtree in reverse order,
-// then stops the Tower control actor. It is idempotent.
+// Shutdown stops every application root independently and then stops the
+// Tower control actor. It is idempotent.
 func (t *Tower) Shutdown() {
 	t.closing.Do(func() {
 		t.bootMu.Lock()
-		root := t.root
-		t.root = nil
+		roots := t.roots
+		t.roots = nil
 		t.booted = false
 		t.bootMu.Unlock()
-		if root != nil {
-			_ = root.Stop(context.Background())
+		for i := len(roots) - 1; i >= 0; i-- {
+			_ = roots[i].Stop(context.Background())
 		}
 		t.stopAPIActor()
 		t.bus.Close()
@@ -289,15 +341,16 @@ func (t *Tower) Shutdown() {
 
 // ActorSnapshot is one live or crashed local actor as shown by tree.
 type ActorSnapshot struct {
-	ActorID      actor.ActorID
-	ActorName    string
-	ActorType    string
-	NodeID       string
-	Epoch        uint64
-	State        string
-	MailboxDepth uint64
-	Restarts     uint64
-	SupervisorID string
+	ApplicationID string
+	ActorID       actor.ActorID
+	ActorName     string
+	ActorType     string
+	NodeID        string
+	Epoch         uint64
+	State         string
+	MailboxDepth  uint64
+	Restarts      uint64
+	SupervisorID  string
 }
 
 // Snapshot reads the observability view published by supervisor actors. It is
@@ -307,34 +360,36 @@ func (t *Tower) Snapshot() []ActorSnapshot {
 	out := make([]ActorSnapshot, 0, len(views))
 	for _, v := range views {
 		out = append(out, ActorSnapshot{
-			ActorID:      v.ActorID,
-			ActorName:    v.ActorName,
-			ActorType:    v.ActorType,
-			NodeID:       v.NodeID,
-			Epoch:        v.Epoch,
-			State:        string(v.State),
-			MailboxDepth: v.MailboxDepth,
-			Restarts:     v.Restarts,
-			SupervisorID: v.SupervisorID,
+			ApplicationID: v.ApplicationID,
+			ActorID:       v.ActorID,
+			ActorName:     v.ActorName,
+			ActorType:     v.ActorType,
+			NodeID:        v.NodeID,
+			Epoch:         v.Epoch,
+			State:         string(v.State),
+			MailboxDepth:  v.MailboxDepth,
+			Restarts:      v.Restarts,
+			SupervisorID:  v.SupervisorID,
 		})
 	}
 	return out
 }
 
-// treeResponse builds the Tower snapshot sent over the Tower QUIC protocol.
+// treeResponse builds the Tower snapshot sent to GetTreeRequest callers.
 func (t *Tower) treeResponse() *towerpb.GetTreeResponse {
 	resp := &towerpb.GetTreeResponse{NodeId: t.cfg.NodeID}
 	for _, a := range t.Snapshot() {
 		resp.Actors = append(resp.Actors, &towerpb.ActorNode{
-			ActorId:      uint64(a.ActorID),
-			ActorName:    a.ActorName,
-			ActorType:    a.ActorType,
-			NodeId:       a.NodeID,
-			Epoch:        a.Epoch,
-			State:        a.State,
-			MailboxDepth: a.MailboxDepth,
-			Restarts:     a.Restarts,
-			SupervisorId: a.SupervisorID,
+			ApplicationId: a.ApplicationID,
+			ActorId:       uint64(a.ActorID),
+			ActorName:     a.ActorName,
+			ActorType:     a.ActorType,
+			NodeId:        a.NodeID,
+			Epoch:         a.Epoch,
+			State:         a.State,
+			MailboxDepth:  a.MailboxDepth,
+			Restarts:      a.Restarts,
+			SupervisorId:  a.SupervisorID,
 		})
 	}
 	return resp

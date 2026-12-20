@@ -28,17 +28,13 @@ type LocalEntry struct {
 	ActorType string
 	State     State
 	Mailbox   *Mailbox
-	Sink      Sink // non-nil for a mailbox hosted behind an external session
 }
 
 func (e LocalEntry) deliver(msg *Message) bool {
-	if e.Sink != nil {
-		return e.Sink.Deliver(msg)
+	if e.Mailbox == nil {
+		return false
 	}
-	if e.Mailbox != nil {
-		return e.Mailbox.Deliver(msg)
-	}
-	return false
+	return e.Mailbox.Deliver(msg)
 }
 
 // Runtime owns local mailboxes, allocates numeric ActorIDs, routes messages,
@@ -54,6 +50,9 @@ type Runtime struct {
 
 	localMu sync.RWMutex
 	local   map[ActorID]LocalEntry
+
+	peerDownMu    sync.RWMutex
+	peerDownHooks []func(nodeID string)
 
 	pendingMu sync.Mutex
 	pending   map[uint64]*pendingCall
@@ -193,17 +192,6 @@ func (r *Runtime) RegisterLocal(actorID ActorID, name, actorType string, mb *Mai
 	r.broadcastRegister(e)
 }
 
-// RegisterHosted attaches a mailbox hosted by an external session under this
-// node's ActorID namespace. Its ActorRef is a normal (node, epoch, id) ref, so
-// any actor in the cluster can reach it through the normal routing.
-func (r *Runtime) RegisterHosted(actorID ActorID, actorType string, sink Sink) {
-	e := LocalEntry{ActorID: actorID, ActorType: actorType, State: StateRunning, Sink: sink}
-	r.localMu.Lock()
-	r.local[e.ActorID] = e
-	r.localMu.Unlock()
-	r.broadcastRegister(e)
-}
-
 // SetLocalState changes the published state. Entering running binds the
 // well-known name; leaving running unbinds it before peers are notified.
 func (r *Runtime) SetLocalState(actorID ActorID, state State) bool {
@@ -311,6 +299,24 @@ func (r *Runtime) handlePeerDown(peer string) {
 	if r.names != nil {
 		r.names.ClearNode(peer)
 	}
+	r.peerDownMu.RLock()
+	hooks := append([]func(string){}, r.peerDownHooks...)
+	r.peerDownMu.RUnlock()
+	for _, hook := range hooks {
+		hook(peer)
+	}
+}
+
+// AddPeerDownHook registers a callback invoked after a peer session is lost.
+// It is used by system actors (for example the Tower) to drop remote
+// observers; normal actors should use monitors instead.
+func (r *Runtime) AddPeerDownHook(fn func(nodeID string)) {
+	if fn == nil {
+		return
+	}
+	r.peerDownMu.Lock()
+	r.peerDownHooks = append(r.peerDownHooks, fn)
+	r.peerDownMu.Unlock()
 }
 
 func registerControl(e LocalEntry, nodeID string, epoch uint64) *envelopepb.ControlMessage {
@@ -499,23 +505,6 @@ func (r *Runtime) handleEnvelope(peer string, env *envelopepb.Envelope) {
 		ReplyTo:       ActorID(env.ReplyToActorId),
 		ReplyNode:     peer,
 	})
-}
-
-// InjectHosted injects an envelope sent by an externally hosted actor. It
-// accepts only local targets under this node's Epoch and overwrites the
-// sender with the hosted ActorID registered by the gateway.
-func (r *Runtime) InjectHosted(sender ActorID, env *envelopepb.Envelope) {
-	if env == nil || env.TargetEpoch != r.epoch {
-		return
-	}
-	env.SenderActorId = uint64(sender)
-	r.handleEnvelope(r.nodeID, env)
-}
-
-// DecodePayload decodes a protobuf payload by its fully-qualified message
-// name. It is used by external actor endpoints that share the wire protocol.
-func DecodePayload(msgType string, payload []byte) (proto.Message, error) {
-	return decodePayload(msgType, payload)
 }
 
 func decodePayload(msgType string, payload []byte) (proto.Message, error) {

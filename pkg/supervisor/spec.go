@@ -19,11 +19,12 @@ const (
 
 // Spec is the immutable supervision specification of one supervisor.
 type Spec struct {
-	ID          string
-	Strategy    string
-	MaxRestarts int
-	Window      time.Duration
-	Children    []*ChildSpec
+	ID            string
+	ApplicationID string // root supervisor ID, inherited by nested supervisors
+	Strategy      string
+	MaxRestarts   int
+	Window        time.Duration
+	Children      []*ChildSpec
 }
 
 // ChildSpec is either an actor child or a nested supervisor child.

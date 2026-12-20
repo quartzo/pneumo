@@ -49,7 +49,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   pneumo up -c <config.toml>
-  pneumo tree --addr <tower_addr>`)
+  pneumo tree [--addr <node_transport_addr>]`)
 }
 
 func runUp(args []string) error {
@@ -130,7 +130,6 @@ func runUp(args []string) error {
 	logger.Info("pneumo node starting",
 		"node_id", cfg.NodeID,
 		"quic", cfg.ListenAddr,
-		"tower", cfg.TowerAddr,
 		"metrics", cfg.MetricsAddr,
 		"config", *configPath,
 	)
@@ -143,12 +142,9 @@ func runUp(args []string) error {
 
 func runTree(args []string) error {
 	fs := flag.NewFlagSet("tree", flag.ContinueOnError)
-	addr := fs.String("addr", "", "Tower QUIC control address")
+	addr := fs.String("addr", tower.DefaultListenAddr, "node actor transport address")
 	if err := fs.Parse(args); err != nil {
 		return err
-	}
-	if *addr == "" {
-		return errors.New("tree: --addr <tower_addr> is required")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -159,17 +155,22 @@ func runTree(args []string) error {
 
 	fmt.Printf("node %s\n", resp.NodeId)
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "SUPERVISOR\tACTOR\tMAILBOX_ID\tTYPE\tSTATE\tEPOCH\tDEPTH\tRESTARTS")
+	fmt.Fprintln(w, "APP\tSUPERVISOR\tACTOR\tMAILBOX_ID\tTYPE\tSTATE\tEPOCH\tDEPTH\tRESTARTS")
+	lastApp := ""
 	lastSupervisor := ""
 	for _, a := range resp.Actors {
+		app := a.ApplicationId
 		sup := a.SupervisorId
-		if sup == lastSupervisor {
-			sup = ""
-		} else {
-			lastSupervisor = a.SupervisorId
+		if app == lastApp {
+			app = ""
+			if sup == lastSupervisor {
+				sup = ""
+			}
 		}
-		fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%d\t%d\t%d\n",
-			sup, a.ActorName, a.ActorId, a.ActorType, a.State, a.Epoch, a.MailboxDepth, a.Restarts)
+		lastApp = a.ApplicationId
+		lastSupervisor = a.SupervisorId
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%d\t%d\t%d\n",
+			app, sup, a.ActorName, a.ActorId, a.ActorType, a.State, a.Epoch, a.MailboxDepth, a.Restarts)
 	}
 	return w.Flush()
 }

@@ -96,13 +96,6 @@ type Handler interface {
 	Handle(ctx context.Context, msg *Message) (proto.Message, error)
 }
 
-// Sink receives deliveries for a local entry instead of a local Mailbox. It
-// is used for actors hosted outside the process (for example a CLI observer
-// attached through the gateway) while keeping a normal cluster ActorRef.
-type Sink interface {
-	Deliver(msg *Message) bool
-}
-
 // HandlerFunc adapts a function to Handler. Background-only actors can use a
 // handler that ignores deliveries.
 type HandlerFunc func(ctx context.Context, msg *Message) (proto.Message, error)

@@ -11,15 +11,16 @@ import (
 // published by the supervisor actor that owns the child; it is never used to
 // make supervision decisions.
 type ActorView struct {
-	ActorID      actor.ActorID
-	ActorName    string
-	ActorType    string
-	NodeID       string
-	Epoch        uint64
-	State        actor.State
-	MailboxDepth uint64
-	Restarts     uint64
-	SupervisorID string
+	ApplicationID string
+	ActorID       actor.ActorID
+	ActorName     string
+	ActorType     string
+	NodeID        string
+	Epoch         uint64
+	State         actor.State
+	MailboxDepth  uint64
+	Restarts      uint64
+	SupervisorID  string
 }
 
 type viewRecord struct {
@@ -88,6 +89,14 @@ func (s *ViewStore) Actors() []ActorView {
 		views = append(views, view)
 	}
 	s.mu.RUnlock()
-	sort.Slice(views, func(i, j int) bool { return views[i].ActorID < views[j].ActorID })
+	sort.Slice(views, func(i, j int) bool {
+		if views[i].ApplicationID != views[j].ApplicationID {
+			return views[i].ApplicationID < views[j].ApplicationID
+		}
+		if views[i].SupervisorID != views[j].SupervisorID {
+			return views[i].SupervisorID < views[j].SupervisorID
+		}
+		return views[i].ActorID < views[j].ActorID
+	})
 	return views
 }

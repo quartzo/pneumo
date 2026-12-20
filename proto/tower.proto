@@ -44,6 +44,7 @@ message ActorNode {
   uint64 mailbox_depth = 7;
   uint64 restarts = 8;
   string supervisor_id = 9;
+  string application_id = 10;
 }
 
 message TowerEvent {
@@ -55,6 +56,7 @@ message TowerEvent {
 }
 
 message ActorStarted {
+  string application_id = 6;
   uint64 actor_id = 1;
   string actor_name = 2;
   string actor_type = 3;
@@ -63,6 +65,7 @@ message ActorStarted {
 }
 
 message ActorDownEvent {
+  string application_id = 7;
   uint64 actor_id = 1;
   string actor_name = 2;
   string actor_type = 3;
@@ -74,14 +77,4 @@ message ActorDownEvent {
 message TransportMode {
   string node_id = 1;
   string mode = 2;
-}
-
-// Session bootstrap, sent once by the gateway on the server-to-client stream
-// before any actor envelopes. It gives the externally hosted observer actor
-// its numeric ActorID and the Tower actor's ActorRef.
-message SessionWelcome {
-  string node_id = 1;
-  uint64 epoch = 2;
-  uint64 tower_actor_id = 3;
-  uint64 observer_actor_id = 4;
 }

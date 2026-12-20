@@ -14,6 +14,7 @@ import (
 	"pneumo/pkg/observability"
 	towerpb "pneumo/pkg/pb/tower"
 	"pneumo/pkg/registry"
+	"pneumo/pkg/transport"
 )
 
 func reserveUDPAddr(t *testing.T) string {
@@ -27,12 +28,11 @@ func reserveUDPAddr(t *testing.T) string {
 	return addr
 }
 
-func TestRunServesGetTreeAndWatchEventsOverQUIC(t *testing.T) {
+func TestTowerActorOverNormalActorTransport(t *testing.T) {
 	addr := reserveUDPAddr(t)
 	cfg, err := ParseConfig(fmt.Sprintf(`node_id = "n1"
-listen_addr = "127.0.0.1:0"
+listen_addr = %q
 metrics_addr = "127.0.0.1:0"
-tower_addr = %q
 drain_timeout = "1s"
 
 [[supervisor]]
@@ -50,9 +50,13 @@ node = "n1"
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}
-	rt := actor.NewRuntime(cfg.NodeID, nil, actor.NoopMetrics{})
+
+	tr, err := transport.NewQUIC(transport.QUICConfig{NodeID: "n1", ListenAddr: addr})
+	if err != nil {
+		t.Fatalf("NewQUIC: %v", err)
+	}
+	rt := actor.NewRuntime("n1", tr, actor.NoopMetrics{})
 	nameRegistry := registry.NewService()
-	defer nameRegistry.Close()
 	rt.SetNameRegistry(nameRegistry)
 	factories := map[string]actor.Factory{
 		"probe": func(actor.BuildContext) (actor.Definition, error) {
@@ -78,31 +82,33 @@ node = "n1"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	runDone := make(chan error, 1)
-	go func() { runDone <- tw.Run(ctx) }()
-
-	// GetTree is the same Tower QUIC protocol used by the CLI.
-	var tree *towerpb.GetTreeResponse
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		callCtx, callCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		resp, err := GetTree(callCtx, addr)
-		callCancel()
-		if err == nil && len(resp.GetActors()) == 1 && resp.GetActors()[0].GetState() == "running" {
-			tree = resp
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("GetTree did not report running actor: resp=%v err=%v", resp, err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if err := tr.Start(ctx); err != nil {
+		t.Fatalf("transport Start: %v", err)
 	}
-	a := tree.GetActors()[0]
-	if tree.GetNodeId() != "n1" || a.GetActorName() != "a" || a.GetActorId() == 0 || a.GetActorType() != "probe" || a.GetSupervisorId() != "sup" {
+	defer tr.Close()
+	defer nameRegistry.Close()
+	if err := tw.Boot(ctx); err != nil {
+		t.Fatalf("Boot: %v", err)
+	}
+	defer tw.Shutdown()
+	waitFor(t, "actor running", func() bool {
+		a, ok := snap(tw, "a")
+		return ok && a.State == "running"
+	})
+
+	// The CLI is just a temporary actor node. It discovers the Tower actor
+	// through the normal name registry; there is no dedicated control port.
+	tree, err := GetTree(ctx, addr)
+	if err != nil {
+		t.Fatalf("GetTree: %v", err)
+	}
+	if len(tree.GetActors()) != 1 {
 		t.Fatalf("unexpected tree: %+v", tree)
 	}
-	if a.GetEpoch() == 0 || a.GetRestarts() != 0 {
-		t.Fatalf("unexpected actor fields: %+v", a)
+	a := tree.GetActors()[0]
+	if tree.GetNodeId() != "n1" || a.GetActorName() != "a" || a.GetApplicationId() != "sup" ||
+		a.GetActorType() != "probe" || a.GetSupervisorId() != "sup" || a.GetActorId() == 0 {
+		t.Fatalf("unexpected tree node: %+v", tree)
 	}
 
 	// WatchEventsRequest is a normal message to the Tower actor mailbox; each
@@ -124,7 +130,7 @@ node = "n1"
 	subDeadline := time.Now().Add(3 * time.Second)
 	for subscribed := false; !subscribed; {
 		if time.Now().After(subDeadline) {
-			t.Fatal("subscription did not receive probe event")
+			t.Fatal("observer did not receive probe event")
 		}
 		tw.publish(probe)
 		select {
@@ -147,8 +153,6 @@ node = "n1"
 				sawDown = true
 			}
 			if s := ev.GetActorStarted(); s != nil && s.GetActorName() == "a" {
-				// The initial ActorStarted was published before subscribe;
-				// only a new numeric ActorID proves the restart arrived.
 				if s.GetActorId() != 0 && s.GetActorId() != a.GetActorId() {
 					sawStarted = true
 				}
@@ -162,15 +166,5 @@ node = "n1"
 	case <-subDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("WatchEvents did not stop after context cancellation")
-	}
-
-	cancel()
-	select {
-	case err := <-runDone:
-		if err != nil {
-			t.Fatalf("Run returned error: %v", err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("Run did not stop after context cancellation")
 	}
 }

@@ -292,6 +292,7 @@ type ActorNode struct {
 	MailboxDepth  uint64                 `protobuf:"varint,7,opt,name=mailbox_depth,json=mailboxDepth,proto3" json:"mailbox_depth,omitempty"`
 	Restarts      uint64                 `protobuf:"varint,8,opt,name=restarts,proto3" json:"restarts,omitempty"`
 	SupervisorId  string                 `protobuf:"bytes,9,opt,name=supervisor_id,json=supervisorId,proto3" json:"supervisor_id,omitempty"`
+	ApplicationId string                 `protobuf:"bytes,10,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -385,6 +386,13 @@ func (x *ActorNode) GetRestarts() uint64 {
 func (x *ActorNode) GetSupervisorId() string {
 	if x != nil {
 		return x.SupervisorId
+	}
+	return ""
+}
+
+func (x *ActorNode) GetApplicationId() string {
+	if x != nil {
+		return x.ApplicationId
 	}
 	return ""
 }
@@ -489,6 +497,7 @@ func (*TowerEvent_TransportMode) isTowerEvent_Event() {}
 
 type ActorStarted struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	ApplicationId string                 `protobuf:"bytes,6,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
 	ActorId       uint64                 `protobuf:"varint,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
 	ActorName     string                 `protobuf:"bytes,2,opt,name=actor_name,json=actorName,proto3" json:"actor_name,omitempty"`
 	ActorType     string                 `protobuf:"bytes,3,opt,name=actor_type,json=actorType,proto3" json:"actor_type,omitempty"`
@@ -528,6 +537,13 @@ func (*ActorStarted) Descriptor() ([]byte, []int) {
 	return file_tower_proto_rawDescGZIP(), []int{7}
 }
 
+func (x *ActorStarted) GetApplicationId() string {
+	if x != nil {
+		return x.ApplicationId
+	}
+	return ""
+}
+
 func (x *ActorStarted) GetActorId() uint64 {
 	if x != nil {
 		return x.ActorId
@@ -565,6 +581,7 @@ func (x *ActorStarted) GetEpoch() uint64 {
 
 type ActorDownEvent struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	ApplicationId string                 `protobuf:"bytes,7,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
 	ActorId       uint64                 `protobuf:"varint,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
 	ActorName     string                 `protobuf:"bytes,2,opt,name=actor_name,json=actorName,proto3" json:"actor_name,omitempty"`
 	ActorType     string                 `protobuf:"bytes,3,opt,name=actor_type,json=actorType,proto3" json:"actor_type,omitempty"`
@@ -603,6 +620,13 @@ func (x *ActorDownEvent) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ActorDownEvent.ProtoReflect.Descriptor instead.
 func (*ActorDownEvent) Descriptor() ([]byte, []int) {
 	return file_tower_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ActorDownEvent) GetApplicationId() string {
+	if x != nil {
+		return x.ApplicationId
+	}
+	return ""
 }
 
 func (x *ActorDownEvent) GetActorId() uint64 {
@@ -699,77 +723,6 @@ func (x *TransportMode) GetMode() string {
 	return ""
 }
 
-// Session bootstrap, sent once by the gateway on the server-to-client stream
-// before any actor envelopes. It gives the externally hosted observer actor
-// its numeric ActorID and the Tower actor's ActorRef.
-type SessionWelcome struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	NodeId          string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Epoch           uint64                 `protobuf:"varint,2,opt,name=epoch,proto3" json:"epoch,omitempty"`
-	TowerActorId    uint64                 `protobuf:"varint,3,opt,name=tower_actor_id,json=towerActorId,proto3" json:"tower_actor_id,omitempty"`
-	ObserverActorId uint64                 `protobuf:"varint,4,opt,name=observer_actor_id,json=observerActorId,proto3" json:"observer_actor_id,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
-}
-
-func (x *SessionWelcome) Reset() {
-	*x = SessionWelcome{}
-	mi := &file_tower_proto_msgTypes[10]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *SessionWelcome) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*SessionWelcome) ProtoMessage() {}
-
-func (x *SessionWelcome) ProtoReflect() protoreflect.Message {
-	mi := &file_tower_proto_msgTypes[10]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use SessionWelcome.ProtoReflect.Descriptor instead.
-func (*SessionWelcome) Descriptor() ([]byte, []int) {
-	return file_tower_proto_rawDescGZIP(), []int{10}
-}
-
-func (x *SessionWelcome) GetNodeId() string {
-	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
-func (x *SessionWelcome) GetEpoch() uint64 {
-	if x != nil {
-		return x.Epoch
-	}
-	return 0
-}
-
-func (x *SessionWelcome) GetTowerActorId() uint64 {
-	if x != nil {
-		return x.TowerActorId
-	}
-	return 0
-}
-
-func (x *SessionWelcome) GetObserverActorId() uint64 {
-	if x != nil {
-		return x.ObserverActorId
-	}
-	return 0
-}
-
 var File_tower_proto protoreflect.FileDescriptor
 
 const file_tower_proto_rawDesc = "" +
@@ -789,7 +742,7 @@ const file_tower_proto_rawDesc = "" +
 	"\x12WatchEventsRequest\x129\n" +
 	"\bobserver\x18\x01 \x01(\v2\x1d.pneumo.tower.v1.ActorAddressR\bobserver\"Q\n" +
 	"\x14UnwatchEventsRequest\x129\n" +
-	"\bobserver\x18\x01 \x01(\v2\x1d.pneumo.tower.v1.ActorAddressR\bobserver\"\x8f\x02\n" +
+	"\bobserver\x18\x01 \x01(\v2\x1d.pneumo.tower.v1.ActorAddressR\bobserver\"\xb6\x02\n" +
 	"\tActorNode\x12\x19\n" +
 	"\bactor_id\x18\x01 \x01(\x04R\aactorId\x12\x1d\n" +
 	"\n" +
@@ -801,23 +754,27 @@ const file_tower_proto_rawDesc = "" +
 	"\x05state\x18\x06 \x01(\tR\x05state\x12#\n" +
 	"\rmailbox_depth\x18\a \x01(\x04R\fmailboxDepth\x12\x1a\n" +
 	"\brestarts\x18\b \x01(\x04R\brestarts\x12#\n" +
-	"\rsupervisor_id\x18\t \x01(\tR\fsupervisorId\"\xe6\x01\n" +
+	"\rsupervisor_id\x18\t \x01(\tR\fsupervisorId\x12%\n" +
+	"\x0eapplication_id\x18\n" +
+	" \x01(\tR\rapplicationId\"\xe6\x01\n" +
 	"\n" +
 	"TowerEvent\x12D\n" +
 	"\ractor_started\x18\x01 \x01(\v2\x1d.pneumo.tower.v1.ActorStartedH\x00R\factorStarted\x12@\n" +
 	"\n" +
 	"actor_down\x18\x02 \x01(\v2\x1f.pneumo.tower.v1.ActorDownEventH\x00R\tactorDown\x12G\n" +
 	"\x0etransport_mode\x18\x03 \x01(\v2\x1e.pneumo.tower.v1.TransportModeH\x00R\rtransportModeB\a\n" +
-	"\x05event\"\x96\x01\n" +
-	"\fActorStarted\x12\x19\n" +
+	"\x05event\"\xbd\x01\n" +
+	"\fActorStarted\x12%\n" +
+	"\x0eapplication_id\x18\x06 \x01(\tR\rapplicationId\x12\x19\n" +
 	"\bactor_id\x18\x01 \x01(\x04R\aactorId\x12\x1d\n" +
 	"\n" +
 	"actor_name\x18\x02 \x01(\tR\tactorName\x12\x1d\n" +
 	"\n" +
 	"actor_type\x18\x03 \x01(\tR\tactorType\x12\x17\n" +
 	"\anode_id\x18\x04 \x01(\tR\x06nodeId\x12\x14\n" +
-	"\x05epoch\x18\x05 \x01(\x04R\x05epoch\"\xb0\x01\n" +
-	"\x0eActorDownEvent\x12\x19\n" +
+	"\x05epoch\x18\x05 \x01(\x04R\x05epoch\"\xd7\x01\n" +
+	"\x0eActorDownEvent\x12%\n" +
+	"\x0eapplication_id\x18\a \x01(\tR\rapplicationId\x12\x19\n" +
 	"\bactor_id\x18\x01 \x01(\x04R\aactorId\x12\x1d\n" +
 	"\n" +
 	"actor_name\x18\x02 \x01(\tR\tactorName\x12\x1d\n" +
@@ -828,12 +785,7 @@ const file_tower_proto_rawDesc = "" +
 	"\x06reason\x18\x06 \x01(\tR\x06reason\"<\n" +
 	"\rTransportMode\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x12\n" +
-	"\x04mode\x18\x02 \x01(\tR\x04mode\"\x91\x01\n" +
-	"\x0eSessionWelcome\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x14\n" +
-	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12$\n" +
-	"\x0etower_actor_id\x18\x03 \x01(\x04R\ftowerActorId\x12*\n" +
-	"\x11observer_actor_id\x18\x04 \x01(\x04R\x0fobserverActorIdB\x1dZ\x1bpneumo/pkg/pb/tower;towerpbb\x06proto3"
+	"\x04mode\x18\x02 \x01(\tR\x04modeB\x1dZ\x1bpneumo/pkg/pb/tower;towerpbb\x06proto3"
 
 var (
 	file_tower_proto_rawDescOnce sync.Once
@@ -847,7 +799,7 @@ func file_tower_proto_rawDescGZIP() []byte {
 	return file_tower_proto_rawDescData
 }
 
-var file_tower_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_tower_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_tower_proto_goTypes = []any{
 	(*ActorAddress)(nil),         // 0: pneumo.tower.v1.ActorAddress
 	(*GetTreeRequest)(nil),       // 1: pneumo.tower.v1.GetTreeRequest
@@ -859,7 +811,6 @@ var file_tower_proto_goTypes = []any{
 	(*ActorStarted)(nil),         // 7: pneumo.tower.v1.ActorStarted
 	(*ActorDownEvent)(nil),       // 8: pneumo.tower.v1.ActorDownEvent
 	(*TransportMode)(nil),        // 9: pneumo.tower.v1.TransportMode
-	(*SessionWelcome)(nil),       // 10: pneumo.tower.v1.SessionWelcome
 }
 var file_tower_proto_depIdxs = []int32{
 	0, // 0: pneumo.tower.v1.GetTreeRequest.reply_to:type_name -> pneumo.tower.v1.ActorAddress
@@ -892,7 +843,7 @@ func file_tower_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_tower_proto_rawDesc), len(file_tower_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

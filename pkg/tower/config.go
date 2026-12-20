@@ -77,7 +77,6 @@ type Config struct {
 	NodeID       string             `toml:"node_id"`
 	ListenAddr   string             `toml:"listen_addr"`
 	MetricsAddr  string             `toml:"metrics_addr"`
-	TowerAddr    string             `toml:"tower_addr"`
 	Peers        []PeerConfig       `toml:"peers"`
 	TLS          TLSConfig          `toml:"tls"`
 	Supervisors  []SupervisorConfig `toml:"supervisor"`
@@ -107,6 +106,9 @@ func ParseConfig(data string) (*Config, error) {
 }
 
 func (c *Config) applyDefaults() {
+	if c.ListenAddr == "" {
+		c.ListenAddr = DefaultListenAddr
+	}
 	for i := range c.Actors {
 		if c.Actors[i].Instances == 0 {
 			c.Actors[i].Instances = 1
@@ -131,6 +133,10 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+// DefaultListenAddr is the node actor-transport listener used when listen_addr
+// is omitted. One host runtime uses this loopback port by default.
+const DefaultListenAddr = "127.0.0.1:9000"
+
 const (
 	StrategyOneForOne  = "one_for_one"
 	StrategyRestForOne = "rest_for_one"
@@ -146,9 +152,6 @@ func (c *Config) validate() error {
 	}
 	if c.MetricsAddr == "" {
 		return fmt.Errorf("tower: metrics_addr is required")
-	}
-	if c.TowerAddr == "" {
-		return fmt.Errorf("tower: tower_addr is required")
 	}
 	if c.DrainTimeout.Duration < 0 || c.BootTimeout.Duration < 0 {
 		return fmt.Errorf("tower: timeouts must not be negative")
@@ -199,6 +202,9 @@ func (c *Config) validate() error {
 		}
 		if _, dup := decls[a.ID]; dup {
 			return fmt.Errorf("tower: duplicate actor declaration %q", a.ID)
+		}
+		if a.ID == towerActorName {
+			return fmt.Errorf("tower: actor name %q is reserved for the Tower system actor", a.ID)
 		}
 		decls[a.ID] = a
 		for _, id := range a.InstanceIDs() {
@@ -278,8 +284,8 @@ func (c *Config) validateHierarchy() error {
 		}
 		return nil
 	}
-	if roots != 1 {
-		return fmt.Errorf("tower: expected exactly one root supervisor, found %d", roots)
+	if roots == 0 {
+		return fmt.Errorf("tower: at least one root supervisor is required")
 	}
 	// Parent cycles (checked independently from the root count so the error is
 	// explicit rather than an orphan root).
@@ -336,27 +342,29 @@ func (c *Config) validateHierarchy() error {
 		children[parent] = list
 	}
 
+	// Each root supervisor is an independent application. Compute the startup
+	// position and owning application of every local actor by walking each
+	// root subtree.
 	position := make(map[string]int)
+	actorApp := make(map[string]string)
 	seq := 0
-	var walk func(string)
-	walk = func(supID string) {
+	var walk func(supID, appID string)
+	walk = func(supID, appID string) {
 		for _, child := range children[supID] {
 			if child.isSup {
-				walk(child.supID)
+				walk(child.supID, appID)
 				continue
 			}
 			position[child.name] = seq
+			actorApp[child.name] = appID
 			seq++
 		}
 	}
-	walkRoot := ""
 	for _, s := range c.Supervisors {
 		if s.Parent == "" {
-			walkRoot = s.ID
-			break
+			walk(s.ID, s.ID)
 		}
 	}
-	walk(walkRoot)
 
 	decls := make(map[string]ActorConfig, len(c.Actors))
 	for _, a := range c.Actors {
@@ -373,6 +381,9 @@ func (c *Config) validateHierarchy() error {
 					continue // remote dependency: satisfied asynchronously by name
 				}
 				for _, depInstance := range dep.InstanceIDs() {
+					if actorApp[depInstance] != actorApp[name] {
+						return fmt.Errorf("tower: actor %q depends on %q from another application; applications must be independent", name, depInstance)
+					}
 					if position[depInstance] >= position[name] {
 						return fmt.Errorf("tower: actor %q depends on %q but is ordered before it; adjust order/parent", name, depInstance)
 					}

@@ -121,16 +121,21 @@ func (q *QUIC) Start(ctx context.Context) error {
 	runCtx := q.ctx
 	q.mu.Unlock()
 
-	ln, err := quic.ListenAddr(q.listenAddr, q.serverTLS, quicParams())
-	if err != nil {
-		return fmt.Errorf("transport: listen %s: %w", q.listenAddr, err)
-	}
-	q.mu.Lock()
-	q.ln = ln
-	q.mu.Unlock()
+	// An empty listen address creates a dial-only client endpoint (used by the
+	// ephemeral CLI node). It has no UDP listener; it uses the connection it
+	// dials to both send and receive actor envelopes.
+	if q.listenAddr != "" {
+		ln, err := quic.ListenAddr(q.listenAddr, q.serverTLS, quicParams())
+		if err != nil {
+			return fmt.Errorf("transport: listen %s: %w", q.listenAddr, err)
+		}
+		q.mu.Lock()
+		q.ln = ln
+		q.mu.Unlock()
 
-	q.wg.Add(1)
-	go q.acceptLoop(runCtx, ln)
+		q.wg.Add(1)
+		go q.acceptLoop(runCtx, ln)
+	}
 	for peer, addr := range q.peers {
 		// Only the lexicographically smaller node dials. Both sides list each
 		// other in peers, so this removes simultaneous-dial churn: the larger
@@ -141,6 +146,42 @@ func (q *QUIC) Start(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// Dial opens a connection to addr and adopts the server node, discovered from
+// its certificate CN, as a peer. It is used by client-only endpoints that are
+// not listed in the server's static peer configuration. The server accepts
+// the connection on its normal actor transport listener and can send replies
+// and messages back over the same QUIC connection.
+func (q *QUIC) Dial(ctx context.Context, addr string) (string, error) {
+	q.mu.Lock()
+	started := q.cancel != nil
+	q.mu.Unlock()
+	if !started {
+		return "", fmt.Errorf("transport: not started")
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tlsConf := q.clientTLS.Clone()
+	tlsConf.InsecureSkipVerify = true // discovery of the local node identity from its certificate CN
+	conn, err := quic.DialAddr(dialCtx, addr, tlsConf, quicParams())
+	if err != nil {
+		return "", fmt.Errorf("transport: dial %s: %w", addr, err)
+	}
+	state := conn.ConnectionState()
+	if len(state.TLS.PeerCertificates) == 0 {
+		_ = conn.CloseWithError(1, "server certificate required")
+		return "", fmt.Errorf("transport: dial %s: server certificate missing", addr)
+	}
+	peer := state.TLS.PeerCertificates[0].Subject.CommonName
+	if peer == "" || peer == q.nodeID {
+		_ = conn.CloseWithError(1, "invalid peer identity")
+		return "", fmt.Errorf("transport: dial %s: invalid peer identity %q", addr, peer)
+	}
+	if !q.installSession(peer, conn, true) {
+		return "", fmt.Errorf("transport: dial %s: session not installed", addr)
+	}
+	return peer, nil
 }
 
 func (q *QUIC) acceptLoop(ctx context.Context, ln *quic.Listener) {
@@ -171,10 +212,12 @@ func (q *QUIC) handleIncoming(ctx context.Context, conn *quic.Conn) {
 		return
 	}
 	peer := state.TLS.PeerCertificates[0].Subject.CommonName
-	if _, known := q.peers[peer]; !known || peer == q.nodeID {
-		_ = conn.CloseWithError(1, "unknown peer")
+	if peer == "" || peer == q.nodeID {
+		_ = conn.CloseWithError(1, "invalid peer identity")
 		return
 	}
+	// Unknown CNs are accepted as ephemeral actor-endpoint peers (for example
+	// a CLI node). Static peers are still used for outbound cluster dialing.
 	q.installSession(peer, conn, false)
 }
 
@@ -270,7 +313,15 @@ func (q *QUIC) SendControl(nodeID string, msg *envelopepb.ControlMessage) bool {
 }
 
 func (q *QUIC) BroadcastControl(msg *envelopepb.ControlMessage) {
-	for peer := range q.peers {
+	q.mu.Lock()
+	peers := make([]string, 0, len(q.sessions))
+	for peer, s := range q.sessions {
+		if !s.isClosed() {
+			peers = append(peers, peer)
+		}
+	}
+	q.mu.Unlock()
+	for _, peer := range peers {
 		q.SendControl(peer, msg)
 	}
 }

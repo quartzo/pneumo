@@ -101,7 +101,6 @@ func nodeAConfig(addrA, addrB string) string {
 	return fmt.Sprintf(`node_id = "node-a"
 listen_addr = %q
 metrics_addr = "127.0.0.1:0"
-tower_addr = "127.0.0.1:0"
 drain_timeout = "2s"
 boot_timeout = "8s"
 
@@ -170,7 +169,6 @@ func nodeBConfig(addrA, addrB string) string {
 	return fmt.Sprintf(`node_id = "node-b"
 listen_addr = %q
 metrics_addr = "127.0.0.1:0"
-tower_addr = "127.0.0.1:0"
 drain_timeout = "2s"
 boot_timeout = "8s"
 

@@ -148,15 +148,16 @@ type childState struct {
 
 // Supervisor is one supervisor actor. All child state is owned by its loop.
 type Supervisor struct {
-	id         string
-	spec       *Spec
-	opts       Options
-	selfID     actor.ActorID
-	mailbox    *actor.Mailbox
-	children   []*childState
-	times      []time.Time
-	started    bool
-	terminated bool
+	id            string
+	applicationID string
+	spec          *Spec
+	opts          Options
+	selfID        actor.ActorID
+	mailbox       *actor.Mailbox
+	children      []*childState
+	times         []time.Time
+	started       bool
+	terminated    bool
 }
 
 // Spawn creates the supervisor actor (mailbox + loop) without starting its
@@ -173,11 +174,16 @@ func Spawn(spec *Spec, opts Options) (*Handle, error) {
 		return nil, err
 	}
 
+	appID := spec.ApplicationID
+	if appID == "" {
+		appID = spec.ID
+	}
 	s := &Supervisor{
-		id:       spec.ID,
-		spec:     spec,
-		opts:     opts,
-		children: make([]*childState, 0, len(spec.Children)),
+		id:            spec.ID,
+		applicationID: appID,
+		spec:          spec,
+		opts:          opts,
+		children:      make([]*childState, 0, len(spec.Children)),
 	}
 	for _, child := range spec.Children {
 		s.children = append(s.children, &childState{spec: child})
@@ -335,14 +341,15 @@ func (s *Supervisor) startActorChild(child *childState) error {
 
 	rt.RegisterLocal(actorID, spec.Name, spec.Type, mb, actor.StateStarting)
 	rtState.Put(ActorView{
-		ActorID:      actorID,
-		ActorName:    spec.Name,
-		ActorType:    spec.Type,
-		NodeID:       rt.NodeID(),
-		Epoch:        epoch,
-		State:        actor.StateStarting,
-		Restarts:     child.restarts,
-		SupervisorID: s.id,
+		ApplicationID: s.applicationID,
+		ActorID:       actorID,
+		ActorName:     spec.Name,
+		ActorType:     spec.Type,
+		NodeID:        rt.NodeID(),
+		Epoch:         epoch,
+		State:         actor.StateStarting,
+		Restarts:      child.restarts,
+		SupervisorID:  s.id,
 	}, mb)
 
 	def, err := safeBuild(spec.Factory, actor.BuildContext{
@@ -414,14 +421,15 @@ func (s *Supervisor) startActorChild(child *childState) error {
 func (s *Supervisor) view(child *childState) ActorView {
 	spec := child.spec.Actor
 	return ActorView{
-		ActorID:      child.actorID,
-		ActorName:    spec.Name,
-		ActorType:    spec.Type,
-		NodeID:       s.opts.Runtime.NodeID(),
-		Epoch:        s.opts.Runtime.Epoch(),
-		State:        actor.StateRunning,
-		Restarts:     child.restarts,
-		SupervisorID: s.id,
+		ApplicationID: s.applicationID,
+		ActorID:       child.actorID,
+		ActorName:     spec.Name,
+		ActorType:     spec.Type,
+		NodeID:        s.opts.Runtime.NodeID(),
+		Epoch:         s.opts.Runtime.Epoch(),
+		State:         actor.StateRunning,
+		Restarts:      child.restarts,
+		SupervisorID:  s.id,
 	}
 }
 

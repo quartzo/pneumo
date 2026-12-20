@@ -9,17 +9,19 @@ import (
 	towerpb "pneumo/pkg/pb/tower"
 )
 
-// The Tower control surface is a system actor. It has its own mailbox and
-// loop; requests, watch registration and lifecycle events are all messages.
-// Responses and events leave it through ordinary Tell calls to the requester
-// or observer ActorRef.
+// The Tower control surface is a normal system actor in the node runtime. It
+// has its own mailbox and loop and is registered under the well-known name
+// "__tower" in the ordinary name registry. Requests, watch registration and
+// lifecycle events are all actor messages; there is no dedicated RPC endpoint.
+// Responses and events leave through ordinary Tell calls to the requester or
+// observer ActorRef.
 
 type towerEventMsg struct {
 	event *towerpb.TowerEvent
 }
 
-type towerDropObserverMsg struct {
-	ref actor.ActorRef
+type towerDropPeerMsg struct {
+	nodeID string
 }
 
 func (t *Tower) startAPIActor() {
@@ -31,7 +33,8 @@ func (t *Tower) startAPIActor() {
 	t.apiCancel = cancel
 	t.apiDone = make(chan struct{})
 	t.watchers = make(map[actor.ActorRef]struct{})
-	t.rt.RegisterLocal(id, "", "tower", mb, actor.StateRunning)
+	t.rt.RegisterLocal(id, towerActorName, "tower", mb, actor.StateStarting)
+	t.rt.SetLocalState(id, actor.StateRunning)
 
 	loop := &actor.Loop{
 		ActorID:   id,
@@ -85,8 +88,12 @@ func (t *Tower) handleTowerMessage(_ context.Context, msg *actor.Message) (proto
 			actor.Tell(t.rt.Target(ref), payload.event)
 		}
 
-	case *towerDropObserverMsg:
-		delete(t.watchers, payload.ref)
+	case *towerDropPeerMsg:
+		for ref := range t.watchers {
+			if ref.NodeID == payload.nodeID {
+				delete(t.watchers, ref)
+			}
+		}
 	}
 	return nil, nil
 }
@@ -105,17 +112,18 @@ func (t *Tower) enqueueTowerEvent(ev *towerpb.TowerEvent) {
 	})
 }
 
-// dropObserver removes a watcher that is no longer reachable, for example
-// because its external session closed.
-func (t *Tower) dropObserver(ref actor.ActorRef) {
+// dropPeerObservers is invoked through the runtime peer-down hook. Remote
+// observers on a disconnected node are no longer reachable; local observers
+// are unaffected.
+func (t *Tower) dropPeerObservers(nodeID string) {
 	if t.apiMailbox == nil {
 		return
 	}
 	t.apiMailbox.Deliver(&actor.Message{
 		TargetActorID: t.apiID,
 		TargetEpoch:   t.rt.Epoch(),
-		Type:          "tower.drop_observer",
-		Payload:       &towerDropObserverMsg{ref: ref},
+		Type:          "tower.drop_peer",
+		Payload:       &towerDropPeerMsg{nodeID: nodeID},
 	})
 }
 

@@ -107,7 +107,6 @@ func baseNodeConfig(body string) string {
 	return fmt.Sprintf(`node_id = "n1"
 listen_addr = "127.0.0.1:0"
 metrics_addr = "127.0.0.1:0"
-tower_addr = "127.0.0.1:0"
 drain_timeout = "1s"
 boot_timeout = "2s"
 %s`, body)
@@ -404,6 +403,66 @@ node = "n1"
 	if calls != 3 {
 		t.Fatalf("factory calls for a = %d, want 3 (initial, child restart, escalation restart)", calls)
 	}
+}
+
+func TestMultipleApplicationsPerHostAreIndependent(t *testing.T) {
+	cfg := baseNodeConfig(`
+[[supervisor]]
+id = "app-a"
+strategy = "one_for_one"
+max_restarts = 0
+window = "1m"
+
+[[supervisor]]
+id = "app-b"
+strategy = "one_for_one"
+max_restarts = 2
+window = "1m"
+
+[[actor]]
+id = "a"
+type = "flaky"
+supervisor = "app-a"
+node = "n1"
+
+[[actor]]
+id = "b"
+type = "flaky"
+supervisor = "app-b"
+node = "n1"
+`)
+	created := map[string]int{}
+	var mu sync.Mutex
+	tw, rt := newTestTower(t, cfg, flakyFactories(t, created, &mu), nil, nil)
+	if err := tw.Boot(context.Background()); err != nil {
+		t.Fatalf("Boot: %v", err)
+	}
+	defer tw.Shutdown()
+	waitFor(t, "both applications running", func() bool {
+		a, ok1 := snap(tw, "a")
+		b, ok2 := snap(tw, "b")
+		return ok1 && ok2 && a.State == "running" && b.State == "running" && a.ApplicationID == "app-a" && b.ApplicationID == "app-b"
+	})
+	beforeB, _ := snap(tw, "b")
+
+	// app-a has max_restarts=0, so the first crash terminates its root
+	// supervisor. app-b is a separate application and must stay untouched.
+	actor.Tell(rt.NameTarget("a"), wrapperspb.String("panic"))
+	waitFor(t, "app-a gone", func() bool {
+		_, ok := snap(tw, "a")
+		return !ok
+	})
+	b, ok := snap(tw, "b")
+	if !ok || b.ActorID != beforeB.ActorID || b.State != "running" || b.Restarts != 0 {
+		t.Fatalf("healthy application app-b was affected: before=%+v after=%+v", beforeB, b)
+	}
+
+	// app-b still supervises its own children normally.
+	actor.Tell(rt.NameTarget("b"), wrapperspb.String("panic"))
+	waitFor(t, "app-b restarted its actor", func() bool {
+		b, ok := snap(tw, "b")
+		return ok && b.State == "running" && b.Restarts == 1 && b.ActorID > beforeB.ActorID
+	})
 }
 
 func TestRestartWindowSlidesWithClock(t *testing.T) {
