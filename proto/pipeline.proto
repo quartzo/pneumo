@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package pneumo.pipeline.v1;
+
+option go_package = "pneumo/pkg/pb/pipeline;pipelinepb";
+
+import "google/protobuf/empty.proto";
+
+message TaskEvent {
+  string id = 1;
+  bytes payload = 2;
+  bool should_panic = 3;
+}
+
+message TaskResult {
+  string id = 1;
+  string worker_id = 2;
+  string status = 3;
+}
+
+message StatsRequest {}
+
+message StatsSnapshot {
+  uint64 received = 1;
+  uint64 completed = 2;
+}
+
+// Unary methods returning google.protobuf.Empty generate Tell-only clients.
+// Methods returning another message generate Tell and Ask clients.
+service Router {
+  rpc Route(TaskEvent) returns (google.protobuf.Empty);
+}
+
+service Worker {
+  rpc Handle(TaskEvent) returns (google.protobuf.Empty);
+}
+
+service Aggregator {
+  rpc Record(TaskResult) returns (google.protobuf.Empty);
+  rpc Snapshot(StatsRequest) returns (StatsSnapshot);
+}

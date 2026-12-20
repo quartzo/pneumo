@@ -1,0 +1,35 @@
+node_id = "node-b"
+listen_addr = "127.0.0.1:9002"
+metrics_addr = "127.0.0.1:9102"
+tower_addr = "127.0.0.1:7102"
+drain_timeout = "5s"
+boot_timeout = "20s"
+
+[[peers]]
+node_id = "node-a"
+addr = "127.0.0.1:9001"
+
+# workers is the root supervisor on node-b. If every Worker keeps crashing and
+# this supervisor exhausts its own budget, it terminates and node-a has no
+# parent for it (each node owns its own local tree).
+[[supervisor]]
+id = "workers"
+strategy = "rest_for_one"
+max_restarts = 50
+window = "60s"
+
+# Remote declaration used as the Workers' dependency. The Aggregator runs on
+# node-a and is reached through the same generated Aggregator client/name.
+[[actor]]
+id = "aggregator"
+type = "aggregator"
+instances = 1
+node = "node-a"
+
+[[actor]]
+id = "worker"
+type = "worker"
+supervisor = "workers"
+depends_on = ["aggregator"]
+instances = 3
+node = "node-b"

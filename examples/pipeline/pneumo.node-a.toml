@@ -1,0 +1,74 @@
+node_id = "node-a"
+listen_addr = "127.0.0.1:9001"
+metrics_addr = "127.0.0.1:9101"
+tower_addr = "127.0.0.1:7101"
+drain_timeout = "5s"
+boot_timeout = "20s"
+
+[[peers]]
+node_id = "node-b"
+addr = "127.0.0.1:9002"
+
+# Node-a tree:
+#   root (one_for_one)
+#   ├── aggregator (actor, order 10)
+#   └── ingest (supervisor, one_for_one, order 30)
+#       ├── router (depends on remote worker)
+#       └── source (depends on router)
+
+[[supervisor]]
+id = "root"
+strategy = "one_for_one"
+max_restarts = 50
+window = "60s"
+
+[[supervisor]]
+id = "ingest"
+parent = "root"
+order = 30
+strategy = "one_for_one"
+max_restarts = 50
+window = "60s"
+
+[[actor]]
+id = "aggregator"
+type = "aggregator"
+supervisor = "root"
+order = 10
+instances = 1
+node = "node-a"
+
+[actor.params]
+summary_interval = "1s"
+
+# Remote declaration: node-a never starts Workers itself. It uses this
+# declaration to wait for their names and to hand name targets to the Router.
+[[actor]]
+id = "worker"
+type = "worker"
+depends_on = ["aggregator"]
+instances = 3
+node = "node-b"
+
+[[actor]]
+id = "router"
+type = "router"
+supervisor = "ingest"
+order = 10
+depends_on = ["worker"]
+instances = 1
+node = "node-a"
+
+[[actor]]
+id = "source"
+type = "source"
+supervisor = "ingest"
+order = 20
+depends_on = ["router"]
+instances = 1
+node = "node-a"
+
+[actor.params]
+burst = 120
+interval = "5ms"
+panic_every = 17
