@@ -34,7 +34,7 @@ func NewMetrics(nodeID string) *Metrics {
 		processed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "pneumo_messages_processed_total",
 			Help: "Messages handled by an actor loop, including handlers that returned an error or panicked.",
-		}, []string{"node_id", "actor_type", "msg_type"}),
+		}, []string{"node_id", "actor_type"}),
 		latency: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "pneumo_message_processing_seconds",
 			Help:    "Time spent handling one message.",
@@ -62,8 +62,8 @@ func (m *Metrics) MailboxDepthChanged(nodeID, actorType string, delta int) {
 	}
 }
 
-func (m *Metrics) MessageProcessed(nodeID, actorType, msgType string, took time.Duration) {
-	m.processed.WithLabelValues(nodeID, actorType, msgType).Inc()
+func (m *Metrics) MessageProcessed(nodeID, actorType string, took time.Duration) {
+	m.processed.WithLabelValues(nodeID, actorType).Inc()
 	m.latency.WithLabelValues(nodeID, actorType).Observe(took.Seconds())
 }
 

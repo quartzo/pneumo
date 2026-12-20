@@ -4,7 +4,8 @@ import (
 	"context"
 
 	"pneumo/pkg/actor"
-	towerpb "pneumo/pkg/pb/tower"
+	"pneumo/pkg/towerapi"
+	"pneumo/pkg/wire"
 )
 
 // The Tower control surface is a normal system actor in the node runtime. It
@@ -15,7 +16,7 @@ import (
 // observer ActorRef.
 
 type towerEventMsg struct {
-	event *towerpb.TowerEvent
+	event *towerapi.TowerEvent
 }
 
 func (t *Tower) startAPIActor() {
@@ -57,61 +58,63 @@ func (t *Tower) stopAPIActor() {
 }
 
 func (t *Tower) handleTowerMessage(_ context.Context, msg *actor.Message) error {
-	switch payload := msg.Payload.(type) {
-	case *towerpb.GetTreeRequest:
-		ref, ok := actorRefFromAddress(payload.GetReplyTo())
+	if ev, ok := msg.Payload.(*towerEventMsg); ok {
+		for ref := range t.watchers {
+			actor.Tell(t.rt.Target(ref), ev.event)
+		}
+		return nil
+	}
+	req, err := wire.DecodePayload[*towerapi.TowerRequest](msg.Payload)
+	if err != nil {
+		return nil
+	}
+	switch req.Op {
+	case "get_tree":
+		ref, ok := actorRefFromAddress(req.ReplyTo)
 		if !ok {
 			return nil
 		}
 		resp := t.treeResponse()
-		resp.CorrelationId = payload.GetCorrelationId()
+		resp.CorrelationId = req.CorrelationId
 		actor.Tell(t.rt.Target(ref), resp)
-
-	case *towerpb.WatchEventsRequest:
-		if ref, ok := actorRefFromAddress(payload.GetObserver()); ok {
+	case "watch":
+		if ref, ok := actorRefFromAddress(req.Observer); ok {
 			t.watchers[ref] = struct{}{}
 		}
-
-	case *towerpb.UnwatchEventsRequest:
-		if ref, ok := actorRefFromAddress(payload.GetObserver()); ok {
+	case "unwatch":
+		if ref, ok := actorRefFromAddress(req.Observer); ok {
 			delete(t.watchers, ref)
 		}
-
-	case *towerEventMsg:
-		for ref := range t.watchers {
-			actor.Tell(t.rt.Target(ref), payload.event)
-		}
-
 	}
 	return nil
 }
 
 // enqueueTowerEvent delivers a lifecycle event to the Tower actor mailbox.
 // The actor then forwards it with Tell to every registered observer.
-func (t *Tower) enqueueTowerEvent(ev *towerpb.TowerEvent) {
+func (t *Tower) enqueueTowerEvent(ev *towerapi.TowerEvent) {
 	if t.apiMailbox == nil {
 		return
 	}
 	t.apiMailbox.Deliver(&actor.Message{
-		Target:  t.rt.LocalRef(t.apiID),
-		Type:    "tower.event",
+		Target: t.rt.LocalRef(t.apiID),
+
 		Payload: &towerEventMsg{event: ev},
 	})
 }
 
-func actorRefFromAddress(a *towerpb.ActorAddress) (actor.ActorRef, bool) {
-	if a == nil || a.GetRealm() == 0 || a.GetNode() == 0 || a.GetActor() == 0 {
+func actorRefFromAddress(a *wire.Address) (actor.ActorRef, bool) {
+	if a == nil || a.Realm == 0 || a.Node == 0 || a.Actor == 0 {
 		return actor.ActorRef{}, false
 	}
 	return actor.ActorRef{
-		Realm:   a.GetRealm(),
-		Node:    a.GetNode(),
-		ActorID: actor.ActorID(a.GetActor()),
+		Realm:   a.Realm,
+		Node:    a.Node,
+		ActorID: actor.ActorID(a.Actor),
 	}, true
 }
 
-func actorAddressFromRef(ref actor.ActorRef) *towerpb.ActorAddress {
-	return &towerpb.ActorAddress{
+func actorAddressFromRef(ref actor.ActorRef) *wire.Address {
+	return &wire.Address{
 		Realm: ref.Realm,
 		Node:  ref.Node,
 		Actor: uint64(ref.ActorID),

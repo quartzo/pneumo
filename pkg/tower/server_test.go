@@ -7,12 +7,11 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"pneumo/pkg/actor"
 	"pneumo/pkg/observability"
-	towerpb "pneumo/pkg/pb/tower"
 	"pneumo/pkg/registry"
+	"pneumo/pkg/towerapi"
 	"pneumo/pkg/transport"
 )
 
@@ -70,7 +69,7 @@ node = "n1"
 		"probe": func(actor.BuildContext) (actor.Definition, error) {
 			return actor.Definition{
 				Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
-					if v, ok := msg.Payload.(*wrapperspb.StringValue); ok && v.GetValue() == "panic" {
+					if v, ok := msg.Payload.(string); ok && v == "panic" {
 						panic("boom")
 					}
 					return nil
@@ -114,17 +113,15 @@ node = "n1"
 	}
 
 	subCtx, stopSub := context.WithCancel(context.Background())
-	events := make(chan *towerpb.TowerEvent, 256)
+	events := make(chan *towerapi.TowerEvent, 256)
 	subDone := make(chan error, 1)
 	go func() {
-		subDone <- WatchEvents(subCtx, redisURL, "n1", func(ev *towerpb.TowerEvent) error {
+		subDone <- WatchEvents(subCtx, redisURL, "n1", func(ev *towerapi.TowerEvent) error {
 			events <- ev
 			return nil
 		})
 	}()
-	probe := &towerpb.TowerEvent{Event: &towerpb.TowerEvent_TransportMode{
-		TransportMode: &towerpb.TransportMode{NodeId: "test", Mode: "probe"},
-	}}
+	probe := &towerapi.TowerEvent{TransportMode: &towerapi.TransportMode{NodeId: "test", Mode: "probe"}}
 	subDeadline := time.Now().Add(3 * time.Second)
 	for subscribed := false; !subscribed; {
 		if time.Now().After(subDeadline) {
@@ -138,7 +135,7 @@ node = "n1"
 		}
 	}
 
-	actor.Tell(rt.NameTarget("a"), wrapperspb.String("panic"))
+	actor.Tell(rt.NameTarget("a"), "panic")
 	var sawDown, sawStarted bool
 	eventDeadline := time.Now().Add(3 * time.Second)
 	for !(sawDown && sawStarted) {

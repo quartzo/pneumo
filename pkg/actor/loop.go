@@ -44,7 +44,7 @@ func (l *Loop) Run(ctx context.Context) *Crash {
 		}
 		start := time.Now()
 		crash := l.process(ctx, msg)
-		metrics.MessageProcessed(l.NodeID, l.ActorType, msg.Type, time.Since(start))
+		metrics.MessageProcessed(l.NodeID, l.ActorType, time.Since(start))
 		if crash != nil {
 			crash.ActorID = l.ActorID
 			crash.ActorType = l.ActorType

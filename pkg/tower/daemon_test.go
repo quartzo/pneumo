@@ -12,12 +12,11 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"pneumo/pkg/actor"
-	nodecontrolpb "pneumo/pkg/pb/nodecontrol"
+	nodecontrolpb "pneumo/pkg/nodecontrol"
 	"pneumo/pkg/transport"
+	"pneumo/pkg/wire"
 )
 
 func TestTowerDaemonAuthorizesAdHocNodeLaunch(t *testing.T) {
@@ -335,63 +334,67 @@ func TestActorCanManageNodesThroughTowerController(t *testing.T) {
 	mgmtID := appRt.NextActorID()
 	mgmtMB := appRt.NewMailbox("manager", appRt.Epoch())
 	cleanupMgmt := setupActor(mgmtID, "manager", mgmtMB, actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
-		cmd, ok := msg.Payload.(*wrapperspb.StringValue)
+		cmd, ok := msg.Payload.(string)
 		if !ok {
 			return nil
 		}
-		replyTo := &nodecontrolpb.ReplyTarget{Realm: realm, Node: appInstance, Actor: uint64(replyID)}
+		replyTo := &wire.Address{Realm: realm, Node: appInstance, Actor: uint64(replyID)}
 		controller := appRt.Target(actor.SystemControllerRef(realm))
-		switch cmd.GetValue() {
+		switch cmd {
 		case "enable":
-			actor.Tell(controller, &nodecontrolpb.EnableNodeRequest{
-				ConfigToml: nodeTOML, StartNow: true, ReplyTo: replyTo,
-			})
+			req := nodecontrolpb.NewEnableNode(replyTo)
+			req.ConfigToml = nodeTOML
+			req.StartNow = true
+			actor.Tell(controller, req)
 		case "status":
-			actor.Tell(controller, &nodecontrolpb.ListNodeStatusesRequest{ReplyTo: replyTo})
+			actor.Tell(controller, nodecontrolpb.NewListNodes(replyTo))
 		case "disable":
-			actor.Tell(controller, &nodecontrolpb.DisableNodeRequest{
-				NodeId: "managed-by-actor", StopNow: true, ReplyTo: replyTo,
-			})
+			actor.Tell(controller, nodecontrolpb.NewDisableNode("managed-by-actor", true, replyTo))
 		}
 		return nil
 	}))
 	defer cleanupMgmt()
 
 	mgmtTarget := appRt.Target(appRt.LocalRef(mgmtID))
-	ask := func(cmd string) proto.Message {
+	ask := func(cmd string, out any) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		actor.Tell(mgmtTarget, wrapperspb.String(cmd))
+		actor.Tell(mgmtTarget, cmd)
 		select {
 		case msg := <-replyCh:
-			return msg.Payload.(proto.Message)
+			raw, ok := msg.Payload.(wire.Raw)
+			if !ok {
+				t.Fatalf("%s reply payload = %T", cmd, msg.Payload)
+			}
+			if err := wire.Unmarshal(raw, out); err != nil {
+				t.Fatalf("decode %s reply: %v", cmd, err)
+			}
 		case <-ctx.Done():
 			t.Fatalf("timed out waiting for %s reply", cmd)
-			return nil
 		}
 	}
 
-	msg := ask("enable")
-	enabled, ok := msg.(*nodecontrolpb.PolicyResponse)
-	if !ok || !enabled.GetOk() || !enabled.GetEnabled() {
-		t.Fatalf("actor enable response = %v", msg)
+	var enabled nodecontrolpb.PolicyResponse
+	ask("enable", &enabled)
+	if !enabled.GetOk() || !enabled.GetEnabled() {
+		t.Fatalf("actor enable response = %v", enabled)
 	}
 	status := controllerStatus(t, redisURL, identity, "managed-by-actor")
 	if status == nil || !status.GetRunning() || !status.GetAutoStart() {
 		t.Fatalf("status after actor enable = %v", status)
 	}
 
-	msg = ask("status")
-	list, ok := msg.(*nodecontrolpb.ListNodeStatusesResponse)
-	if !ok || len(list.GetNodes()) != 1 || !list.GetNodes()[0].GetRunning() {
-		t.Fatalf("actor status response = %v", msg)
+	var list nodecontrolpb.ListNodeStatusesResponse
+	ask("status", &list)
+	if len(list.GetNodes()) != 1 || !list.GetNodes()[0].GetRunning() {
+		t.Fatalf("actor status response = %v", list)
 	}
 
-	msg = ask("disable")
-	disabled, ok := msg.(*nodecontrolpb.PolicyResponse)
-	if !ok || !disabled.GetOk() || disabled.GetEnabled() {
-		t.Fatalf("actor disable response = %v", msg)
+	var disabled nodecontrolpb.PolicyResponse
+	ask("disable", &disabled)
+	if !disabled.GetOk() || disabled.GetEnabled() {
+		t.Fatalf("actor disable response = %v", disabled)
 	}
 	status = controllerStatus(t, redisURL, identity, "managed-by-actor")
 	if status == nil || status.GetRunning() || status.GetAutoStart() {
@@ -475,7 +478,7 @@ func triggerNodeCrash(t *testing.T, rt *actor.Runtime, nodeAlias, actorName stri
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	actor.Tell(target, &nodecontrolpb.ListNodeStatusesRequest{})
+	actor.Tell(target, "go")
 }
 
 func startCrasherDaemon(t *testing.T) (redisURL, identity string, stop func()) {

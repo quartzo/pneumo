@@ -8,8 +8,6 @@ import (
 	"runtime/debug"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"pneumo/pkg/actor"
 )
 
@@ -80,8 +78,8 @@ func (h *Handle) Start(ctx context.Context) error {
 	}
 	result := make(chan error, 1)
 	msg := &actor.Message{
-		Target:  h.supervisor.opts.Runtime.LocalRef(h.actorID),
-		Type:    "supervisor.start",
+		Target: h.supervisor.opts.Runtime.LocalRef(h.actorID),
+
 		Payload: &startCmd{ctx: ctx, done: result},
 	}
 	if !h.supervisor.mailbox.Deliver(msg) {
@@ -106,8 +104,8 @@ func (h *Handle) stop(ctx context.Context, graceful bool) error {
 	}
 	done := make(chan struct{})
 	msg := &actor.Message{
-		Target:  h.supervisor.opts.Runtime.LocalRef(h.actorID),
-		Type:    "supervisor.stop",
+		Target: h.supervisor.opts.Runtime.LocalRef(h.actorID),
+
 		Payload: &stopCmd{graceful: graceful, done: done},
 	}
 	if !h.supervisor.mailbox.Deliver(msg) {
@@ -340,8 +338,8 @@ func (s *Supervisor) startActorChild(child *childState) error {
 		Deps:      spec.Deps,
 		WorkDir:   s.opts.WorkDir,
 		Env:       cloneEnv(s.opts.Env),
-		Tell: func(ref actor.ActorRef, msg proto.Message) {
-			actor.Tell(rt.Target(ref), msg)
+		Tell: func(ref actor.ActorRef, payload any) {
+			actor.Tell(rt.Target(ref), payload)
 		},
 	})
 	if err == nil && def.Handler == nil {

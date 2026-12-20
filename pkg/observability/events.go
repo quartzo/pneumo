@@ -3,11 +3,11 @@ package observability
 import (
 	"sync"
 
-	towerpb "pneumo/pkg/pb/tower"
+	"pneumo/pkg/towerapi"
 )
 
 type subscriber struct {
-	ch chan *towerpb.TowerEvent
+	ch chan *towerapi.TowerEvent
 }
 
 // EventBus fans Tower lifecycle events out to subscribers. Publishing never
@@ -24,19 +24,19 @@ func NewEventBus() *EventBus {
 	return &EventBus{subs: make(map[uint64]*subscriber)}
 }
 
-func (b *EventBus) Subscribe(buffer int) (uint64, <-chan *towerpb.TowerEvent) {
+func (b *EventBus) Subscribe(buffer int) (uint64, <-chan *towerapi.TowerEvent) {
 	if buffer <= 0 {
 		buffer = 16
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
-		ch := make(chan *towerpb.TowerEvent)
+		ch := make(chan *towerapi.TowerEvent)
 		close(ch)
 		return 0, ch
 	}
 	b.next++
-	sub := &subscriber{ch: make(chan *towerpb.TowerEvent, buffer)}
+	sub := &subscriber{ch: make(chan *towerapi.TowerEvent, buffer)}
 	b.subs[b.next] = sub
 	return b.next, sub.ch
 }
@@ -50,7 +50,7 @@ func (b *EventBus) Unsubscribe(id uint64) {
 	}
 }
 
-func (b *EventBus) Publish(ev *towerpb.TowerEvent) {
+func (b *EventBus) Publish(ev *towerapi.TowerEvent) {
 	if ev == nil {
 		return
 	}

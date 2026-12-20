@@ -8,7 +8,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 
-	envelopepb "pneumo/pkg/pb/envelope"
+	"pneumo/pkg/wire"
 )
 
 func waitChan[T any](t *testing.T, what string, ch <-chan T) T {
@@ -71,58 +71,68 @@ func TestRedisNodeChannelAndSingleOutboundQueue(t *testing.T) {
 	defer b.Close()
 
 	type received struct {
-		node uint64
-		env  *envelopepb.Envelope
+		node    uint64
+		actor   uint64
+		payload []byte
 	}
 	envs := make(chan received, 64)
-	b.SetCallbacks(Callbacks{OnEnvelope: func(node uint64, env *envelopepb.Envelope) {
-		envs <- received{node: node, env: env}
+	b.SetCallbacks(Callbacks{OnEnvelope: func(node, actor uint64, payload []byte) {
+		envs <- received{node: node, actor: actor, payload: append([]byte(nil), payload...)}
 	}})
 	if err := b.SubscribeNode(22); err != nil {
 		t.Fatalf("subscribe node: %v", err)
 	}
-	// Subscribing the node channel is idempotent and does not create per-actor
-	// mailboxes/channels.
 	if err := b.SubscribeNode(22); err != nil {
 		t.Fatalf("repeat subscribe node: %v", err)
 	}
 
-	makeEnv := func(actor uint64, payload string) *envelopepb.Envelope {
-		return &envelopepb.Envelope{
-			Actor:   actor,
-			MsgType: "test.Message",
-			Payload: []byte(payload),
-		}
-	}
 	for i, actor := range []uint64{42, 43, 44} {
-		payload := "m" + string(rune('0'+i))
-		if !a.Send(realm, 22, makeEnv(actor, payload)) {
+		payload := []byte("m" + strconv.Itoa(i))
+		if !a.Send(realm, 22, actor, payload) {
 			t.Fatal("Send returned false")
 		}
-		got := waitChan(t, "node envelope", envs)
-		if got.node != 22 || got.env.GetActor() != actor || string(got.env.GetPayload()) != payload {
-			t.Fatalf("received = node %d env %v", got.node, got.env)
+		got := waitChan(t, "node frame", envs)
+		if got.node != 22 || got.actor != actor || string(got.payload) != string(payload) {
+			t.Fatalf("received = node %d actor %d payload %q", got.node, got.actor, got.payload)
 		}
 	}
 
-	// A burst of messages to different target actors uses the same node queue
-	// and preserves enqueue order in publication.
+	// Verify actual wire framing: 8-byte big-endian actor + CBOR payload bytes.
+	rawPayload, err := wire.Marshal(map[string]any{"id": "task-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.Send(realm, 22, 99, rawPayload) {
+		t.Fatal("Send framed payload returned false")
+	}
+	got := waitChan(t, "framed envelope", envs)
+	if got.actor != 99 {
+		t.Fatalf("framed actor = %d, want 99", got.actor)
+	}
+	doc, err := wire.DecodeAny(got.payload)
+	if err != nil {
+		t.Fatalf("payload is not CBOR: %v", err)
+	}
+	if m, ok := doc.(map[string]any); !ok || m["id"] != "task-1" {
+		t.Fatalf("decoded payload = %#v", doc)
+	}
+
 	const burst = 50
 	for i := 0; i < burst; i++ {
-		if !a.Send(realm, 22, makeEnv(uint64(100+i), "b"+strconv.Itoa(i))) {
+		payload := []byte("b" + strconv.Itoa(i))
+		if !a.Send(realm, 22, uint64(100+i), payload) {
 			t.Fatal("burst Send returned false")
 		}
 	}
 	for i := 0; i < burst; i++ {
-		got := waitChan(t, "burst envelope", envs)
+		got := waitChan(t, "burst frame", envs)
 		wantActor, wantPayload := uint64(100+i), "b"+strconv.Itoa(i)
-		if got.node != 22 || got.env.GetActor() != wantActor || string(got.env.GetPayload()) != wantPayload {
+		if got.node != 22 || got.actor != wantActor || string(got.payload) != wantPayload {
 			t.Fatalf("burst[%d] = node %d actor %d payload %q, want actor %d payload %q",
-				i, got.node, got.env.GetActor(), string(got.env.GetPayload()), wantActor, wantPayload)
+				i, got.node, got.actor, got.payload, wantActor, wantPayload)
 		}
 	}
 
-	// Node directory maps alias -> node instance.
 	gotRealm, gotB, err := a.ResolveNode(ctx, "node-b")
 	if err != nil || gotRealm != realm || gotB != 22 {
 		t.Fatalf("ResolveNode = %d, %d, %v", gotRealm, gotB, err)
@@ -131,10 +141,8 @@ func TestRedisNodeChannelAndSingleOutboundQueue(t *testing.T) {
 	if err != nil || nodes["node-a"] != 11 || nodes["node-b"] != 22 {
 		t.Fatalf("ListNodes = %v, %v", nodes, err)
 	}
-
-	// Different untrusted/unknown realm is dropped locally.
-	if a.Send(realm+1, 22, makeEnv(42, "foreign")) {
-		t.Fatal("Send accepted an envelope for an unknown realm")
+	if a.Send(realm+1, 22, 42, []byte("foreign")) {
+		t.Fatal("Send accepted a frame for an unknown realm")
 	}
 }
 
@@ -156,8 +164,6 @@ func TestRedisCrossRealmConversation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// B has no configured route back to A; it interns the route explicitly
-	// (for example via realm discovery) before replying.
 	b, err := NewRedis(RedisConfig{URL: urlB, Realm: realmB, NodeInstance: 22, NodeAlias: "node-b"})
 	if err != nil {
 		t.Fatal(err)
@@ -173,39 +179,43 @@ func TestRedisCrossRealmConversation(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 
-	envsB := make(chan *envelopepb.Envelope, 4)
-	b.SetCallbacks(Callbacks{OnEnvelope: func(node uint64, env *envelopepb.Envelope) {
+	type frame struct {
+		actor   uint64
+		payload []byte
+	}
+	envsB := make(chan frame, 4)
+	b.SetCallbacks(Callbacks{OnEnvelope: func(node, actor uint64, payload []byte) {
 		if node == 22 {
-			envsB <- env
+			envsB <- frame{actor: actor, payload: payload}
 		}
 	}})
 	if err := b.SubscribeNode(22); err != nil {
 		t.Fatal(err)
 	}
-	envsA := make(chan *envelopepb.Envelope, 4)
-	a.SetCallbacks(Callbacks{OnEnvelope: func(node uint64, env *envelopepb.Envelope) {
+	envsA := make(chan frame, 4)
+	a.SetCallbacks(Callbacks{OnEnvelope: func(node, actor uint64, payload []byte) {
 		if node == 11 {
-			envsA <- env
+			envsA <- frame{actor: actor, payload: payload}
 		}
 	}})
 	if err := a.SubscribeNode(11); err != nil {
 		t.Fatal(err)
 	}
-	if !a.Send(realmB, 22, &envelopepb.Envelope{Actor: 42, MsgType: "test.Request", Payload: []byte("req")}) {
+	if !a.Send(realmB, 22, 42, []byte("req")) {
 		t.Fatal("cross-realm Send returned false")
 	}
-	got := waitChan(t, "cross-realm envelope", envsB)
-	if got.GetActor() != 42 {
-		t.Fatalf("request envelope = %v", got)
+	got := waitChan(t, "cross-realm frame", envsB)
+	if got.actor != 42 || string(got.payload) != "req" {
+		t.Fatalf("request frame = %+v", got)
 	}
 	if err := b.InternRoute(urlA); err != nil {
 		t.Fatal(err)
 	}
-	if !b.Send(realmA, 11, &envelopepb.Envelope{Actor: 2, MsgType: "test.Response", Payload: []byte("resp")}) {
+	if !b.Send(realmA, 11, 2, []byte("resp")) {
 		t.Fatal("reply to learned realm returned false")
 	}
 	reply := waitChan(t, "reply at origin", envsA)
-	if reply.GetActor() != 2 || string(reply.GetPayload()) != "resp" {
-		t.Fatalf("reply envelope = %v", reply)
+	if reply.actor != 2 || string(reply.payload) != "resp" {
+		t.Fatalf("reply frame = %+v", reply)
 	}
 }

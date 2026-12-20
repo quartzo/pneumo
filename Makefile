@@ -1,19 +1,9 @@
 GO ?= go
-PROTOC ?= protoc
 BIN := bin
 CLI := $(BIN)/pneumo
 NODE_BIN := $(BIN)/pipeline-node
 
-.PHONY: proto build test run-monolith run-node-a run-node-b tree clean
-
-proto:
-	$(GO) build -o $(BIN)/protoc-gen-pneumo ./cmd/protoc-gen-pneumo
-	PATH="$(CURDIR)/$(BIN):$$PATH" $(PROTOC) -I proto \
-		--go_out=. --go_opt=module=pneumo \
-		proto/envelope.proto proto/tower.proto proto/pipeline.proto proto/registry.proto proto/directory.proto proto/nodecontrol.proto
-	PATH="$(CURDIR)/$(BIN):$$PATH" $(PROTOC) -I proto \
-		--pneumo_out=. --pneumo_opt=module=pneumo \
-		proto/pipeline.proto
+.PHONY: build test run-monolith run-node-a run-node-b tree clean
 
 build:
 	$(GO) build -o $(CLI) ./cmd/pneumo

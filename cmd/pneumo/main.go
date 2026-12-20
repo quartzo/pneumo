@@ -14,8 +14,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	towerpb "pneumo/pkg/pb/tower"
 	"pneumo/pkg/tower"
+	"pneumo/pkg/towerapi"
 	"pneumo/pkg/transport"
 )
 
@@ -423,7 +423,7 @@ func runTree(args []string) error {
 	return nil
 }
 
-func printTree(resp *towerpb.GetTreeResponse) {
+func printTree(resp *towerapi.GetTreeResponse) {
 	fmt.Printf("node %s\n", resp.GetNodeId())
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(w, "APP\tSUPERVISOR\tACTOR\tMAILBOX_ID\tTYPE\tSTATE\tNODE_INSTANCE\tDEPTH\tRESTARTS")

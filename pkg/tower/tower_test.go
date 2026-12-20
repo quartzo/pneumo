@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/types/known/wrapperspb"
-
 	"pneumo/pkg/actor"
 	"pneumo/pkg/observability"
 	"pneumo/pkg/registry"
@@ -28,9 +26,9 @@ type recordingMetrics struct {
 	restarts []restartRecord
 }
 
-func (m *recordingMetrics) MailboxDepthChanged(string, string, int)                {}
-func (m *recordingMetrics) MessageProcessed(string, string, string, time.Duration) {}
-func (m *recordingMetrics) TransportSent(string, string)                           {}
+func (m *recordingMetrics) MailboxDepthChanged(string, string, int)        {}
+func (m *recordingMetrics) MessageProcessed(string, string, time.Duration) {}
+func (m *recordingMetrics) TransportSent(string, string)                   {}
 func (m *recordingMetrics) ActorRestarted(_, actorType, reason string) {
 	m.mu.Lock()
 	m.restarts = append(m.restarts, restartRecord{actorType: actorType, reason: reason})
@@ -119,7 +117,7 @@ func flakyFactories(t *testing.T, created map[string]int, mu *sync.Mutex) map[st
 			mu.Unlock()
 			return actor.Definition{
 				Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
-					if v, ok := msg.Payload.(*wrapperspb.StringValue); ok && v.GetValue() == "panic" {
+					if v, ok := msg.Payload.(string); ok && v == "panic" {
 						panic("injected failure")
 					}
 					return nil
@@ -166,7 +164,7 @@ node = "n1"
 	beforeB, _ := snap(tw, "b")
 	_, events := tw.Bus().Subscribe(32)
 
-	actor.Tell(rt.NameTarget("a"), wrapperspb.String("panic"))
+	actor.Tell(rt.NameTarget("a"), "panic")
 	waitFor(t, "a restarted", func() bool {
 		a, ok := snap(tw, "a")
 		return ok && a.State == "running" && a.Restarts == 1 && a.ActorID > beforeA.ActorID
@@ -249,7 +247,7 @@ node = "n1"
 	beforeB, _ := snap(tw, "b")
 	beforeC, _ := snap(tw, "c")
 
-	actor.Tell(rt.NameTarget("b"), wrapperspb.String("panic"))
+	actor.Tell(rt.NameTarget("b"), "panic")
 	waitFor(t, "b and c restarted", func() bool {
 		b, ok1 := snap(tw, "b")
 		c, ok2 := snap(tw, "c")
@@ -315,7 +313,7 @@ node = "n1"
 	beforeA, _ := snap(tw, "a")
 	beforeB, _ := snap(tw, "b")
 
-	actor.Tell(rt.NameTarget("a"), wrapperspb.String("panic"))
+	actor.Tell(rt.NameTarget("a"), "panic")
 	waitFor(t, "all children restarted", func() bool {
 		a, ok1 := snap(tw, "a")
 		b, ok2 := snap(tw, "b")
@@ -372,7 +370,7 @@ node = "n1"
 	})
 	beforeB, _ := snap(tw, "b")
 
-	actor.Tell(rt.NameTarget("a"), wrapperspb.String("panic"))
+	actor.Tell(rt.NameTarget("a"), "panic")
 	waitFor(t, "first restart inside child supervisor", func() bool {
 		a, ok := snap(tw, "a")
 		return ok && a.Restarts == 1 && a.State == "running"
@@ -382,7 +380,7 @@ node = "n1"
 	// Second crash exhausts the child supervisor budget. The child supervisor
 	// terminates; the root supervisor detects that death through Monitor/DOWN
 	// and restarts the whole child-supervisor subtree.
-	actor.Tell(rt.NameTarget("a"), wrapperspb.String("panic"))
+	actor.Tell(rt.NameTarget("a"), "panic")
 	waitFor(t, "child supervisor restarted by root", func() bool {
 		a, ok := snap(tw, "a")
 		return ok && a.State == "running" && a.ActorID > afterFirst.ActorID && a.Restarts == 0
@@ -445,7 +443,7 @@ node = "n1"
 
 	// app-a has max_restarts=0, so the first crash terminates its root
 	// supervisor. app-b is a separate application and must stay untouched.
-	actor.Tell(rt.NameTarget("a"), wrapperspb.String("panic"))
+	actor.Tell(rt.NameTarget("a"), "panic")
 	waitFor(t, "app-a gone", func() bool {
 		_, ok := snap(tw, "a")
 		return !ok
@@ -456,7 +454,7 @@ node = "n1"
 	}
 
 	// app-b still supervises its own children normally.
-	actor.Tell(rt.NameTarget("b"), wrapperspb.String("panic"))
+	actor.Tell(rt.NameTarget("b"), "panic")
 	waitFor(t, "app-b restarted its actor", func() bool {
 		b, ok := snap(tw, "b")
 		return ok && b.State == "running" && b.Restarts == 1 && b.ActorID > beforeB.ActorID
@@ -492,13 +490,13 @@ node = "n1"
 		return ok && a.State == "running"
 	})
 
-	actor.Tell(rt.NameTarget("a"), wrapperspb.String("panic"))
+	actor.Tell(rt.NameTarget("a"), "panic")
 	waitFor(t, "first restart", func() bool {
 		a, ok := snap(tw, "a")
 		return ok && a.Restarts == 1 && a.State == "running"
 	})
 	nowNanos.Add(int64(11 * time.Second))
-	actor.Tell(rt.NameTarget("a"), wrapperspb.String("panic"))
+	actor.Tell(rt.NameTarget("a"), "panic")
 	waitFor(t, "second restart after window", func() bool {
 		a, ok := snap(tw, "a")
 		return ok && a.Restarts == 2 && a.State == "running"

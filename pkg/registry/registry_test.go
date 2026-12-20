@@ -6,7 +6,8 @@ import (
 	"time"
 
 	"pneumo/pkg/actor"
-	registrypb "pneumo/pkg/pb/registry"
+	"pneumo/pkg/registryapi"
+	"pneumo/pkg/wire"
 )
 
 func newTestService(t *testing.T) (*actor.Runtime, *Service) {
@@ -64,21 +65,19 @@ func TestServiceAnswersLookupMessages(t *testing.T) {
 	rt.RegisterLocal(replyID, "", "reply", replyMB, actor.StateRunning)
 	defer replyMB.Close()
 
-	lookup := func(name string) *registrypb.LookupNameResponse {
+	lookup := func(name string) *registryapi.LookupNameResponse {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
-		actor.Tell(rt.Target(rt.LocalRef(actor.SystemRegistryActorID)), &registrypb.LookupNameRequest{
-			Name:       name,
-			ReplyRealm: rt.Realm(),
-			ReplyNode:  rt.NodeInstance(),
-			ReplyActor: uint64(replyID),
+		actor.Tell(rt.Target(rt.LocalRef(actor.SystemRegistryActorID)), &registryapi.LookupNameRequest{
+			Name:    name,
+			ReplyTo: &wire.Address{Realm: rt.Realm(), Node: rt.NodeInstance(), Actor: uint64(replyID)},
 		})
 		msg, err := replyMB.Dequeue(ctx)
 		if err != nil {
 			t.Fatalf("lookup %q: %v", name, err)
 		}
-		resp, ok := msg.Payload.(*registrypb.LookupNameResponse)
+		resp, ok := msg.Payload.(*registryapi.LookupNameResponse)
 		if !ok {
 			t.Fatalf("lookup %q response = %#v", name, msg.Payload)
 		}

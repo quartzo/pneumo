@@ -10,7 +10,8 @@ import (
 	"sync/atomic"
 
 	"pneumo/pkg/actor"
-	registrypb "pneumo/pkg/pb/registry"
+	"pneumo/pkg/registryapi"
+	"pneumo/pkg/wire"
 )
 
 // Binding is the current ActorRef registered under a well-known name.
@@ -94,21 +95,22 @@ func (s *Service) handle(_ context.Context, msg *actor.Message) error {
 	case *unbindCmd:
 		s.unbind(payload)
 		close(payload.done)
-	case *registrypb.LookupNameRequest:
-		if payload.GetReplyActor() == 0 {
+	default:
+		req, err := wire.DecodePayload[*registryapi.LookupNameRequest](msg.Payload)
+		if err != nil || req.ReplyTo == nil || req.ReplyTo.Actor == 0 {
 			return nil
 		}
-		ref, ok := s.Resolve(payload.GetName())
-		resp := &registrypb.LookupNameResponse{Found: ok}
+		ref, ok := s.Resolve(req.Name)
+		resp := &registryapi.LookupNameResponse{Found: ok}
 		if ok {
 			resp.Realm = ref.Realm
 			resp.Node = ref.Node
 			resp.Actor = uint64(ref.ActorID)
 		}
 		reply := actor.ActorRef{
-			Realm:   payload.GetReplyRealm(),
-			Node:    payload.GetReplyNode(),
-			ActorID: actor.ActorID(payload.GetReplyActor()),
+			Realm:   req.ReplyTo.Realm,
+			Node:    req.ReplyTo.Node,
+			ActorID: actor.ActorID(req.ReplyTo.Actor),
 		}
 		actor.Tell(s.rt.Target(reply), resp)
 	}
@@ -171,7 +173,6 @@ func (s *Service) BindLocal(name string, ref actor.ActorRef, actorType string) {
 	done := make(chan struct{})
 	if !s.mailbox.Deliver(&actor.Message{
 		Target:  s.rt.LocalRef(s.actorID),
-		Type:    "registry.bind",
 		Payload: &bindCmd{name: name, ref: ref, actorType: actorType, done: done},
 	}) {
 		return
@@ -186,7 +187,6 @@ func (s *Service) UnbindLocal(name string, ref actor.ActorRef) {
 	done := make(chan struct{})
 	if !s.mailbox.Deliver(&actor.Message{
 		Target:  s.rt.LocalRef(s.actorID),
-		Type:    "registry.unbind",
 		Payload: &unbindCmd{name: name, ref: ref, done: done},
 	}) {
 		return

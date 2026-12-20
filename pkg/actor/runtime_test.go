@@ -5,8 +5,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 type fakeNames struct {
@@ -105,7 +103,7 @@ func TestTellLocalFastPathAndNumericRefs(t *testing.T) {
 
 	const n = 5000
 	for i := 0; i < n; i++ {
-		Tell(rt.NameTarget("sink"), wrapperspb.String("x"))
+		Tell(rt.NameTarget("sink"), "x")
 	}
 	if got := mb.Depth(); got != n {
 		t.Fatalf("depth = %d, want %d", got, n)
@@ -124,11 +122,11 @@ func TestTellLocalFastPathAndNumericRefs(t *testing.T) {
 	rt.SetLocalState(newID, StateRunning)
 	rt.RemoveLocal(id, "panic")
 	mb.Close()
-	Tell(rt.Target(ref), wrapperspb.String("old"))
+	Tell(rt.Target(ref), "old")
 	if newMB.Depth() != 0 {
 		t.Fatalf("old ref delivered to new mailbox")
 	}
-	Tell(rt.NameTarget("sink"), wrapperspb.String("new"))
+	Tell(rt.NameTarget("sink"), "new")
 	if newMB.Depth() != 1 {
 		t.Fatalf("name target depth = %d, want 1", newMB.Depth())
 	}
@@ -239,9 +237,9 @@ func TestLoopRecoversPanicAndReturnsCrash(t *testing.T) {
 		}
 		crashes <- loop.Run(context.Background())
 	}()
-	Tell(rt.NameTarget("boom"), wrapperspb.String("go"))
+	Tell(rt.NameTarget("boom"), "go")
 	// No name registry is installed in this runtime; use the fixed target.
-	Tell(rt.Target(rt.LocalRef(id)), wrapperspb.String("go"))
+	Tell(rt.Target(rt.LocalRef(id)), "go")
 	select {
 	case crash := <-crashes:
 		if crash == nil || crash.ActorID != id || crash.Reason != "panic" {

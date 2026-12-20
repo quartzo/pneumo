@@ -15,7 +15,7 @@ func TestMailboxUnboundedFIFOWithoutConsumer(t *testing.T) {
 	const n = 20000
 
 	for i := 0; i < n; i++ {
-		if !mb.Deliver(&Message{Type: "test.Message"}) {
+		if !mb.Deliver(&Message{Payload: "test.Message"}) {
 			t.Fatalf("delivery %d was not enqueued", i)
 		}
 	}
@@ -33,8 +33,8 @@ func TestMailboxUnboundedFIFOWithoutConsumer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dequeue %d: %v", i, err)
 		}
-		if msg.Type != "test.Message" {
-			t.Fatalf("message %d type = %q", i, msg.Type)
+		if msg.Payload != "test.Message" {
+			t.Fatalf("message %d payload = %q", i, msg.Payload)
 		}
 	}
 	if got := mb.Depth(); got != 0 {
@@ -45,17 +45,17 @@ func TestMailboxUnboundedFIFOWithoutConsumer(t *testing.T) {
 func TestMailboxDrainAndClose(t *testing.T) {
 	mb := NewMailbox(0, nil)
 	for i := 0; i < 3; i++ {
-		if !mb.Deliver(&Message{Type: fmt.Sprint(i)}) {
+		if !mb.Deliver(&Message{Payload: fmt.Sprint(i)}) {
 			t.Fatalf("delivery %d failed", i)
 		}
 	}
 	mb.BeginDrain()
-	if mb.Deliver(&Message{Type: "late"}) {
+	if mb.Deliver(&Message{Payload: "late"}) {
 		t.Fatal("delivery accepted after BeginDrain")
 	}
 	for i := 0; i < 3; i++ {
 		msg, err := mb.Dequeue(context.Background())
-		if err != nil || msg.Type != fmt.Sprint(i) {
+		if err != nil || msg.Payload != fmt.Sprint(i) {
 			t.Fatalf("drain dequeue %d = %+v, %v", i, msg, err)
 		}
 	}

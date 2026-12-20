@@ -16,9 +16,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-	"google.golang.org/protobuf/proto"
 
-	envelopepb "pneumo/pkg/pb/envelope"
+	"pneumo/pkg/wire"
 )
 
 // canonicalAuthority normalizes a host:port identity (or a redis URL) to
@@ -159,9 +158,10 @@ type remoteRoute struct {
 }
 
 type queuedEnvelope struct {
-	realm uint64
-	node  uint64
-	env   *envelopepb.Envelope
+	realm   uint64
+	node    uint64
+	actor   uint64
+	payload []byte
 }
 
 // Redis is a Pub/Sub envelope transport with one channel per node and one
@@ -383,12 +383,12 @@ func (t *Redis) receiveLoop() {
 			if !ok {
 				continue
 			}
-			env := new(envelopepb.Envelope)
-			if err := proto.Unmarshal([]byte(msg.Payload), env); err != nil {
+			actor, payload, err := wire.UnpackFrame([]byte(msg.Payload))
+			if err != nil {
 				continue
 			}
 			if cb := t.callbacks(); cb.OnEnvelope != nil {
-				cb.OnEnvelope(node, env)
+				cb.OnEnvelope(node, actor, payload)
 			}
 		}
 	}
@@ -419,8 +419,8 @@ func (t *Redis) SubscribeNode(node uint64) error {
 // process. The destination (realm, node) selects the Redis route/channel and
 // is not stored in the envelope. It returns false when the transport is
 // closed, the destination realm is unknown, or the envelope is invalid.
-func (t *Redis) Send(realm, node uint64, env *envelopepb.Envelope) bool {
-	if env == nil || env.GetActor() == 0 || realm == 0 {
+func (t *Redis) Send(realm, node, actor uint64, payload []byte) bool {
+	if actor == 0 || realm == 0 || len(payload) == 0 {
 		return false
 	}
 	if _, ok := t.routeFor(realm); !ok {
@@ -431,7 +431,7 @@ func (t *Redis) Send(realm, node uint64, env *envelopepb.Envelope) bool {
 		t.outMu.Unlock()
 		return false
 	}
-	t.outQueue = append(t.outQueue, queuedEnvelope{realm: realm, node: node, env: env})
+	t.outQueue = append(t.outQueue, queuedEnvelope{realm: realm, node: node, actor: actor, payload: payload})
 	t.outMu.Unlock()
 	select {
 	case t.outWake <- struct{}{}:
@@ -465,7 +465,7 @@ func (t *Redis) publishLoop() {
 		if !ok {
 			return
 		}
-		data, err := proto.Marshal(item.env)
+		data, err := wire.PackFrame(item.actor, item.payload)
 		if err != nil {
 			continue
 		}

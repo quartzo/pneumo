@@ -6,7 +6,7 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 
-	towerpb "pneumo/pkg/pb/tower"
+	"pneumo/pkg/towerapi"
 )
 
 func familyByName(t *testing.T, mf []*dto.MetricFamily) map[string]*dto.MetricFamily {
@@ -30,7 +30,7 @@ func TestMetricsUseLowCardinalityLabels(t *testing.T) {
 	m := NewMetrics("node-a")
 	m.MailboxDepthChanged("node-a", "worker", 3)
 	m.MailboxDepthChanged("node-a", "worker", -1)
-	m.MessageProcessed("node-a", "worker", "pneumo.pipeline.v1.TaskEvent", 10*time.Millisecond)
+	m.MessageProcessed("node-a", "worker", 10*time.Millisecond)
 	m.ActorRestarted("node-a", "worker", "panic")
 	m.TransportSent("node-a", "redis")
 
@@ -76,7 +76,7 @@ func TestMetricsUseLowCardinalityLabels(t *testing.T) {
 		t.Fatalf("processed counter = %v, want 1", got)
 	}
 	procLabels := labelsOf(processed)
-	if procLabels["node_id"] != "node-a" || procLabels["actor_type"] != "worker" || procLabels["msg_type"] != "pneumo.pipeline.v1.TaskEvent" {
+	if procLabels["node_id"] != "node-a" || procLabels["actor_type"] != "worker" {
 		t.Fatalf("processed labels = %v", procLabels)
 	}
 
@@ -110,9 +110,7 @@ func TestEventBusNeverBlocksOnSlowSubscriber(t *testing.T) {
 	bus := NewEventBus()
 	id, ch := bus.Subscribe(1)
 	for i := 0; i < 5; i++ {
-		bus.Publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_TransportMode{
-			TransportMode: &towerpb.TransportMode{NodeId: "n", Mode: "redis"},
-		}})
+		bus.Publish(&towerapi.TowerEvent{TransportMode: &towerapi.TransportMode{NodeId: "n", Mode: "redis"}})
 	}
 	if _, ok := <-ch; !ok {
 		t.Fatal("subscriber channel closed unexpectedly")

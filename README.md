@@ -1,6 +1,6 @@
 # Pneumo v0
 
-An isolated-actor runtime and control plane in Go. The goal is to externalize Erlang's actor model: typed Protobuf fire-and-forget `Tell`, monitors, supervisors that are themselves actors with a TOML-declared hierarchy, a node-local name registry, and numeric mailboxes transported over **Redis Pub/Sub**.
+An isolated-actor runtime and control plane in Go. The goal is to externalize Erlang's actor model: fire-and-forget `Tell` with self-contained CBOR payloads, monitors, supervisors that are themselves actors with a TOML-declared hierarchy, a node-local name registry, and numeric mailboxes transported over **Redis Pub/Sub**.
 
 There is no QUIC, no TLS certificate management, and no dedicated RPC/control port. Each machine normally has its own Redis realm and independent Tower/runtime; nodes in the same realm use its Redis, and messages between realms are published directly to the destination realm's Redis. Same-node deliveries use an in-memory fast path.
 
@@ -33,7 +33,7 @@ realm=4f3c... node_instance=00ab... actor=7
 ### Local and remote delivery
 
 1. `target.realm == local.realm && target.node == local.node_instance`: direct in-memory delivery to the local mailbox; Redis is not involved.
-2. Same realm, different node instance: publish the `Envelope` on the target node's single Redis channel.
+2. Same realm, different node instance: encode the payload as CBOR, prefix the target actor id (8 bytes big-endian) and publish on the target node's single Redis channel.
 3. Different realm: the runtime looks up `realm -> redis://host:port` in its append-only realm route table and publishes directly on the destination Redis node channel. Configured peers and realm discovery populate routes; replies are ordinary messages routed the same way (the application protocol carries any reply mailbox address).
 
 ### Remote name resolution
@@ -86,24 +86,16 @@ node runtime
 
 ```text
 Redis channel = pneumo:<realm-hex>:<node-instance-hex>
-message       = serialized Envelope Protobuf
+message       = [actor_id: 8 bytes big-endian uint64][payload: one CBOR item]
 ```
 
-Envelope:
-
-```proto
-message Envelope {
-  uint64 actor = 1;  // target mailbox inside the node channel
-  string msg_type = 2;
-  bytes payload = 3;
-}
-```
-
+- The node channel identifies the destination node; the 8-byte binary prefix identifies the destination actor mailbox inside that node. There is **no CBOR envelope**, no `type`/`msg_type` field, no sender, and no RPC metadata on the wire.
+- The payload is an open CBOR value (usually a map) and is self-contained: any language can decode it without a schema or `.proto` file. Message meaning/type is a convention of the target actor/protocol (field shapes, an `op` key, or separate actors/mailboxes).
+- Local intra-node delivery is a direct in-memory fast path with native payloads and **zero serialization**; CBOR framing is only used at the remote Redis boundary.
 - Each node has one Redis Pub/Sub channel and one subscriber connection; there are no per-actor channels or `SUBSCRIBE`/`UNSUBSCRIBE` operations per mailbox. The realm system namespace (`node-instance = 0`) has its own channel on the Tower host.
-- The node channel identifies the node; the envelope only selects the target actor/mailbox inside that node. The node decodes the envelope once and dispatches to that actor's FIFO mailbox.
-- Origin is not transport metadata: there is no `sender` field. An actor that needs to identify itself or receive a response must carry that in its protocol payload (for example `tower.proto` `GetTreeRequest.reply_to` or `nodecontrol.proto` `ReplyTarget`). Replies are ordinary `Tell` messages to an ordinary mailbox.
-- `Send(realm, node, envelope)` selects the route/channel from the target node address and enqueues the envelope into the node's single unbounded outbound FIFO queue. One writer goroutine publishes sequentially; there are no per-actor-pair queues or writers.
-- A node keeps an append-only `realm -> remoteRoute{redis_url, client}` table; publishing to another realm uses that realm's Redis client and channel. Subscriber messages are decoded and delivered into unbounded local mailboxes.
+- `Send(realm, node, actor, payload)` selects the route/channel from the target node address and enqueues into the node's single unbounded outbound FIFO queue. One writer goroutine publishes sequentially; there are no per-actor-pair queues or writers.
+- A node keeps an append-only `realm -> remoteRoute{redis_url, client}` table; publishing to another realm uses that realm's Redis client and channel. Received frames are decoded once and dispatched to the target actor's FIFO mailbox as CBOR bytes; the actor handler decodes/converts according to its convention (`wire.DecodePayload` in Go or direct CBOR decoding in other languages).
+- Users/protocols that need replies carry reply mailbox addresses inside their own CBOR payload (for example `pkg/towerapi.TowerRequest`, the per-operation `pkg/nodecontrol` payloads, `pkg/registryapi.LookupNameRequest`). Replies are ordinary `Tell` messages.
 - Redis Pub/Sub is at-most-once: messages published while no subscriber exists are lost; Redis restart/reconnect or output-buffer limits can drop messages. There is no persistence or replay.
 - Redis connection handling, memory, CPU, and the publish client are shared by the node.
 
@@ -127,14 +119,16 @@ It is also registered under the local name `__directory`. Node instance `0` is a
 ## Layout
 
 ```text
-proto/                          Protobuf contracts
 cmd/pneumo/                     CLI: tower, node policy/status, up (ad-hoc request), tree
-cmd/protoc-gen-pneumo/          generator for typed handlers and clients
 pkg/actor/                      Runtime, numeric ActorRef, Target/name, Mailbox, Tell, Loop, Monitor/DOWN
+pkg/wire/                       Binary actor frame + CBOR payload codec helpers
 pkg/supervisor/                 actor supervisors, strategies, hierarchy, observable ViewStore
 pkg/registry/                   node-local registry system actor
+pkg/registryapi/                CBOR registry message convention
 pkg/transport/                  Transport interface + Redis Pub/Sub implementation
 pkg/tower/                      TOML, node runtime manager, Tower actor, realm daemon/process supervisor, CLI client
+pkg/towerapi/                   CBOR Tower actor message convention
+pkg/nodecontrol/                CBOR node-control message convention
 pkg/observability/              low-cardinality Prometheus metrics and event bus
 examples/pipeline/              Source -> Router -> Workers -> Aggregator PoC + TOMLs
 examples/pipeline/cmd/node/     pipeline-node executable (registers example factories)
@@ -152,7 +146,7 @@ A realm Tower runs as a daemon (`pneumo tower -c host.toml`). It is the only com
 - runs the reserved realm system actors at `(realm, 0, SystemDirectoryActorID=3)` and `(realm, 0, SystemTowerControllerActorID=4)`;
 - owns the persistent boot policy (`[[node]] config=... auto_start=...`) including restart policy and exponential backoff;
 - supervises node processes: process exit (including an application root supervisor terminating), kill, or failed boot start is treated as a node failure and restarted with a new `node_instance_id` according to policy;
-- accepts `StartNodeRequest`, `StopNodeRequest`, `EnableNodeRequest`, `DisableNodeRequest` and `ListNodeStatusesRequest` messages at the reserved controller mailbox.
+- accepts the CBOR node-control operations (`start`, `stop`, `enable`, `disable`, `list`) at the reserved controller mailbox.
 
 ### Node executable contract
 
@@ -182,7 +176,7 @@ group = "nodea"   # group name or numeric gid; defaults to user's primary group
 - The child's supplementary groups are cleared, and it runs with the configured real/effective UID/GID.
 - The materialized node config file is chowned to the target user/group with mode `0600` so the child can read it.
 - The node's `work_dir` and executable must be accessible by the target user; privileged metrics ports (<1024) cannot be bound after dropping.
-- The same `user`/`group` overrides are available in ad-hoc requests (`--user`, `--group`), persistent policy (`pneumo node enable --user --group`), host `[[node]]`, and the controller protobuf messages.
+- The same `user`/`group` overrides are available in ad-hoc requests (`--user`, `--group`), persistent policy (`pneumo node enable --user --group`), host `[[node]]`, and the CBOR node-control messages.
 
 ### Node commands (systemd-like)
 
@@ -236,18 +230,16 @@ Ad-hoc CLI:
 
 ### Management from actors
 
-The controller is an ordinary realm system actor mailbox, so application actors can manage nodes using the same protocol messages the CLI uses. Requests that expect a response carry a `ReplyTarget` pointing to a normal mailbox; the controller sends the response back via ordinary `Tell`:
+The controller is an ordinary realm system actor mailbox, so application actors can manage nodes using the same protocol messages the CLI uses. Each operation has its own CBOR payload shape with an `op` convention field; requests that expect a response carry a reply mailbox address as a compact CBOR array `[realm, node, actor]`:
 
 ```go
-actor.Tell(rt.Target(actor.SystemControllerRef(rt.Realm())), &nodecontrolpb.DisableNodeRequest{
-    NodeId:  "node-b",
-    StopNow: true,
-    ReplyTo: &nodecontrolpb.ReplyTarget{Realm: rt.Realm(), Node: rt.NodeInstance(), Actor: uint64(myMailboxID)},
-})
-// response (*nodecontrolpb.PolicyResponse) arrives in myMailboxID as a normal Tell.
+reply := &wire.Address{Realm: rt.Realm(), Node: rt.NodeInstance(), Actor: uint64(myMailboxID)}
+req := nodecontrol.NewDisableNode("node-b", true, reply)
+actor.Tell(rt.Target(actor.SystemControllerRef(rt.Realm())), req)
+// response (*nodecontrol.PolicyResponse) arrives in myMailboxID as a normal Tell.
 ```
 
-`EnableNodeRequest`, `StartNodeRequest`, `StopNodeRequest`, `DisableNodeRequest` and `ListNodeStatusesRequest` are all handled at `(realm, 0, SystemTowerControllerActorID)`. Request/reply correlation belongs to that protocol, not to the transport envelope. Access control is currently all-or-nothing within the realm.
+On the wire the request is a map like `{"op":"disable","node_id":"node-b","stop_now":true,"reply_to":[realm,node,actor]}`. The controller decodes the `op` convention and then the operation-specific fields. Request/reply metadata lives in that protocol, not in the transport wire format. Access control is currently all-or-nothing within the realm.
 
 ## Running the PoC
 
@@ -316,7 +308,7 @@ Example discovery seed in a node TOML:
 discovery_seeds = ["redis://127.0.0.1:6380"]
 ```
 
-The CLI is itself a temporary actor node in the realm. It resolves the node alias through the Redis node directory, looks up `__tower` in that node's local registry, and sends `GetTreeRequest`/`WatchEventsRequest` as ordinary actor messages. `GetTreeResponse` and `TowerEvent` arrive in its observer mailbox.
+The CLI is itself a temporary actor node in the realm. It resolves the node alias through the Redis node directory, looks up `__tower` in that node's local registry, and sends CBOR `TowerRequest` payloads (`op = get_tree/watch/unwatch`) as ordinary actor messages. `GetTreeResponse` and `TowerEvent` CBOR payloads arrive in its observer mailbox.
 
 ```text
 node node-b
@@ -332,7 +324,7 @@ curl -s http://127.0.0.1:9102/metrics | grep '^pneumo_'   # node B
 ```
 
 - `pneumo_mailbox_depth{node_id,actor_type}` (Gauge)
-- `pneumo_messages_processed_total{node_id,actor_type,msg_type}` (Counter)
+- `pneumo_messages_processed_total{node_id,actor_type}` (Counter)
 - `pneumo_message_processing_seconds{node_id,actor_type}` (Histogram)
 - `pneumo_actor_restarts_total{node_id,actor_type,reason}` (Counter; `panic`, `init`, `rest_for_one`, `one_for_all`)
 - `pneumo_transport_messages_sent_total{node_id,mode}` (Counter; `in_memory` or `redis`)

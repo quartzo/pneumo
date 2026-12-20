@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"time"
-
-	"google.golang.org/protobuf/proto"
 )
 
 // ErrUnknownMessage is returned by generated adapters for message types they
@@ -94,17 +92,17 @@ const (
 	StateCrashed  State = "crashed"
 )
 
-// Message is a decoded delivery. For user actors Payload is a protobuf
-// message; system actors such as the registry may use internal values.
+// Message is a decoded delivery. Payload is a native value on local delivery,
+// wire.Raw on remote delivery, or an internal value for system actors.
 type Message struct {
 	Target  ActorRef
-	Type    string
 	Payload any
 }
 
 // Handler processes one delivery. Messages are fire-and-forget Tell
 // deliveries; an actor that needs to reply defines reply messages in its own
-// protocol and sends them with Tell.
+// protocol and sends them with Tell. Payload is a native value on local
+// delivery or wire.Raw on remote delivery.
 type Handler interface {
 	Handle(ctx context.Context, msg *Message) error
 }
@@ -119,7 +117,7 @@ func (f HandlerFunc) Handle(ctx context.Context, msg *Message) error {
 // Metrics is the subset of observability owned by the actor runtime.
 type Metrics interface {
 	MailboxDepthChanged(nodeID, actorType string, delta int)
-	MessageProcessed(nodeID, actorType, msgType string, took time.Duration)
+	MessageProcessed(nodeID, actorType string, took time.Duration)
 	ActorRestarted(nodeID, actorType, reason string)
 	TransportSent(nodeID, mode string)
 }
@@ -127,10 +125,10 @@ type Metrics interface {
 // NoopMetrics is useful in tests and embedded uses without Prometheus.
 type NoopMetrics struct{}
 
-func (NoopMetrics) MailboxDepthChanged(string, string, int)                {}
-func (NoopMetrics) MessageProcessed(string, string, string, time.Duration) {}
-func (NoopMetrics) ActorRestarted(string, string, string)                  {}
-func (NoopMetrics) TransportSent(string, string)                           {}
+func (NoopMetrics) MailboxDepthChanged(string, string, int)        {}
+func (NoopMetrics) MessageProcessed(string, string, time.Duration) {}
+func (NoopMetrics) ActorRestarted(string, string, string)          {}
+func (NoopMetrics) TransportSent(string, string)                   {}
 
 // BuildContext is passed to actor factories. Deps contains targets for every
 // instance of each declaration named in depends_on.
@@ -149,9 +147,9 @@ type BuildContext struct {
 	WorkDir string
 	Env     map[string]string
 
-	// Tell sends a message to an explicit actor address (for protocols that
+	// Tell sends a payload to an explicit actor address (for protocols that
 	// carry reply mailboxes inside their own payloads).
-	Tell func(ref ActorRef, msg proto.Message)
+	Tell func(ref ActorRef, payload any)
 }
 
 // Definition is the lifecycle surface a factory provides to the Tower.

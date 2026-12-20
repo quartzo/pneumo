@@ -17,11 +17,11 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"google.golang.org/protobuf/proto"
 
 	"pneumo/pkg/actor"
-	nodecontrolpb "pneumo/pkg/pb/nodecontrol"
+	nodecontrolpb "pneumo/pkg/nodecontrol"
 	"pneumo/pkg/transport"
+	"pneumo/pkg/wire"
 )
 
 const (
@@ -124,7 +124,7 @@ func LoadHostConfig(path string) (*HostConfig, error) {
 // Daemon is the realm Tower host. It owns the reserved realm system actors
 // (DirectoryActor and controller), generates node_instance IDs, starts/stops
 // in-process node runtimes according to its persistent policy or an ad-hoc
-// StartNodeRequest, and is the only component allowed to launch nodes.
+// StartNode request, and is the only component allowed to launch nodes.
 type Daemon struct {
 	host  *HostConfig
 	realm uint64
@@ -516,32 +516,31 @@ func (d *Daemon) shutdown(_ context.Context) {
 	_ = d.tr.Close()
 }
 
-func (d *Daemon) replyControl(target *nodecontrolpb.ReplyTarget, resp proto.Message) {
-	if target == nil || target.GetActor() == 0 || resp == nil {
+func (d *Daemon) replyControl(target *wire.Address, resp any) {
+	if target == nil || target.Actor == 0 || resp == nil {
 		return
 	}
 	ref := actor.ActorRef{
-		Realm:   target.GetRealm(),
-		Node:    target.GetNode(),
-		ActorID: actor.ActorID(target.GetActor()),
+		Realm:   target.Realm,
+		Node:    target.Node,
+		ActorID: actor.ActorID(target.Actor),
 	}
 	actor.Tell(d.rt.Target(ref), resp)
 }
 
 func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) error {
-	switch payload := msg.Payload.(type) {
-	case *nodecontrolpb.StartNodeRequest:
-		configTOML := payload.GetConfigToml()
-		overrides := nodeLaunchOverrides{
-			WorkDir: payload.GetWorkDir(),
-			Env:     payload.GetEnv(),
-			User:    payload.GetUser(),
-			Group:   payload.GetGroup(),
-		}
+	decoded, err := nodecontrolpb.DecodeRequest(msg.Payload)
+	if err != nil || decoded == nil {
+		return nil
+	}
+	switch req := decoded.(type) {
+	case *nodecontrolpb.StartNode:
+		configTOML := req.ConfigToml
+		overrides := nodeLaunchOverrides{WorkDir: req.WorkDir, Env: req.Env, User: req.User, Group: req.Group}
 		if configTOML == "" {
-			entry := d.policyFor(payload.GetNodeId())
+			entry := d.policyFor(req.NodeId)
 			if entry == nil {
-				d.replyControl(payload.GetReplyTo(), &nodecontrolpb.StartNodeResponse{Ok: false, Error: fmt.Sprintf("node %q is not configured", payload.GetNodeId())})
+				d.replyControl(req.ReplyTo, &nodecontrolpb.StartNodeResponse{Ok: false, Error: fmt.Sprintf("node %q is not configured", req.NodeId)})
 				return nil
 			}
 			configTOML = entry.ConfigTOML
@@ -549,34 +548,34 @@ func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) error {
 		}
 		unit, err := d.startUnit(context.Background(), configTOML, true, overrides)
 		if err != nil {
-			d.replyControl(payload.GetReplyTo(), &nodecontrolpb.StartNodeResponse{Ok: false, Error: err.Error()})
+			d.replyControl(req.ReplyTo, &nodecontrolpb.StartNodeResponse{Ok: false, Error: err.Error()})
 			return nil
 		}
-		d.replyControl(payload.GetReplyTo(), &nodecontrolpb.StartNodeResponse{Ok: true, NodeId: unit.alias, NodeInstance: unit.nodeInstance})
+		d.replyControl(req.ReplyTo, &nodecontrolpb.StartNodeResponse{Ok: true, NodeId: unit.alias, NodeInstance: unit.nodeInstance})
 
-	case *nodecontrolpb.EnableNodeRequest:
-		resp, err := d.enablePolicy(payload)
+	case *nodecontrolpb.EnableNode:
+		resp, err := d.enablePolicy(req)
 		if err != nil {
-			resp = &nodecontrolpb.PolicyResponse{Ok: false, NodeId: payload.GetNodeId(), Error: err.Error()}
+			resp = &nodecontrolpb.PolicyResponse{Ok: false, NodeId: req.NodeId, Error: err.Error()}
 		}
-		d.replyControl(payload.GetReplyTo(), resp)
+		d.replyControl(req.ReplyTo, resp)
 
-	case *nodecontrolpb.DisableNodeRequest:
-		resp, err := d.disablePolicy(payload)
+	case *nodecontrolpb.DisableNode:
+		resp, err := d.disablePolicy(req)
 		if err != nil {
-			resp = &nodecontrolpb.PolicyResponse{Ok: false, NodeId: payload.GetNodeId(), Error: err.Error()}
+			resp = &nodecontrolpb.PolicyResponse{Ok: false, NodeId: req.NodeId, Error: err.Error()}
 		}
-		d.replyControl(payload.GetReplyTo(), resp)
+		d.replyControl(req.ReplyTo, resp)
 
-	case *nodecontrolpb.StopNodeRequest:
-		if err := d.stopUnit(payload.GetNodeId(), true); err != nil {
-			d.replyControl(payload.GetReplyTo(), &nodecontrolpb.StopNodeResponse{Ok: false, Error: err.Error()})
+	case *nodecontrolpb.StopNode:
+		if err := d.stopUnit(req.NodeId, true); err != nil {
+			d.replyControl(req.ReplyTo, &nodecontrolpb.StopNodeResponse{Ok: false, Error: err.Error()})
 			return nil
 		}
-		d.replyControl(payload.GetReplyTo(), &nodecontrolpb.StopNodeResponse{Ok: true})
+		d.replyControl(req.ReplyTo, &nodecontrolpb.StopNodeResponse{Ok: true})
 
-	case *nodecontrolpb.ListNodeStatusesRequest:
-		d.replyControl(payload.GetReplyTo(), d.listStatuses())
+	case *nodecontrolpb.ListNodes:
+		d.replyControl(req.ReplyTo, d.listStatuses())
 	}
 	return nil
 }
@@ -1204,16 +1203,16 @@ func (d *Daemon) policyFor(nodeID string) *policyEntry {
 	return d.policy[nodeID].clone()
 }
 
-func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontrolpb.PolicyResponse, error) {
+func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNode) (*nodecontrolpb.PolicyResponse, error) {
 	var cfg *Config
-	if req.GetConfigToml() != "" {
+	if req.ConfigToml != "" {
 		var err error
-		cfg, err = ParseConfigWithoutEnvironment(req.GetConfigToml())
+		cfg, err = ParseConfigWithoutEnvironment(req.ConfigToml)
 		if err != nil {
 			return nil, err
 		}
-		if req.GetNodeId() != "" && req.GetNodeId() != cfg.NodeID {
-			return nil, fmt.Errorf("node_id %q does not match config node_id %q", req.GetNodeId(), cfg.NodeID)
+		if req.NodeId != "" && req.NodeId != cfg.NodeID {
+			return nil, fmt.Errorf("node_id %q does not match config node_id %q", req.NodeId, cfg.NodeID)
 		}
 		realm, err := transport.RedisRealmFromIdentity(cfg.RedisIdentity)
 		if err != nil {
@@ -1225,7 +1224,7 @@ func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontro
 	}
 
 	d.policyMu.Lock()
-	nodeID := req.GetNodeId()
+	nodeID := req.NodeId
 	if cfg != nil {
 		nodeID = cfg.NodeID
 	}
@@ -1236,7 +1235,7 @@ func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontro
 	old := d.policy[nodeID].clone()
 	var entry *policyEntry
 	if cfg != nil {
-		entry = defaultPolicyEntry(nodeID, req.GetConfigToml(), true)
+		entry = defaultPolicyEntry(nodeID, req.ConfigToml, true)
 	} else {
 		existing, ok := d.policy[nodeID]
 		if !ok {
@@ -1246,37 +1245,37 @@ func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontro
 		entry = existing.clone()
 		entry.AutoStart = true
 	}
-	if req.GetRestart() != "" {
-		entry.Restart = req.GetRestart()
+	if req.Restart != "" {
+		entry.Restart = req.Restart
 	}
-	if req.GetMaxRestarts() != 0 {
-		entry.MaxRestarts = int(req.GetMaxRestarts())
+	if req.MaxRestarts != 0 {
+		entry.MaxRestarts = int(req.MaxRestarts)
 	}
-	if req.GetWindowMs() != 0 {
-		entry.WindowMS = req.GetWindowMs()
+	if req.WindowMs != 0 {
+		entry.WindowMS = req.WindowMs
 	}
-	if req.GetBackoffMs() != 0 {
-		entry.BackoffMS = req.GetBackoffMs()
+	if req.BackoffMs != 0 {
+		entry.BackoffMS = req.BackoffMs
 	}
-	if req.GetMaxBackoffMs() != 0 {
-		entry.MaxBackoffMS = req.GetMaxBackoffMs()
+	if req.MaxBackoffMs != 0 {
+		entry.MaxBackoffMS = req.MaxBackoffMs
 	}
-	if req.GetWorkDir() != "" {
-		entry.WorkDir = req.GetWorkDir()
+	if req.WorkDir != "" {
+		entry.WorkDir = req.WorkDir
 	}
-	if len(req.GetEnv()) > 0 {
+	if len(req.Env) > 0 {
 		if entry.Env == nil {
-			entry.Env = make(map[string]string, len(req.GetEnv()))
+			entry.Env = make(map[string]string, len(req.Env))
 		}
-		for k, v := range req.GetEnv() {
+		for k, v := range req.Env {
 			entry.Env[k] = v
 		}
 	}
-	if req.GetUser() != "" {
-		entry.User = req.GetUser()
+	if req.User != "" {
+		entry.User = req.User
 	}
-	if req.GetGroup() != "" {
-		entry.Group = req.GetGroup()
+	if req.Group != "" {
+		entry.Group = req.Group
 	}
 	if err := entry.normalize(); err != nil {
 		d.policyMu.Unlock()
@@ -1297,7 +1296,7 @@ func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontro
 	d.policyMu.Unlock()
 
 	resp := &nodecontrolpb.PolicyResponse{Ok: true, NodeId: nodeID, Enabled: true}
-	if req.GetStartNow() {
+	if req.StartNow {
 		d.mu.Lock()
 		_, running := d.units[nodeID]
 		d.mu.Unlock()
@@ -1311,8 +1310,8 @@ func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontro
 	return resp, nil
 }
 
-func (d *Daemon) disablePolicy(req *nodecontrolpb.DisableNodeRequest) (*nodecontrolpb.PolicyResponse, error) {
-	nodeID := req.GetNodeId()
+func (d *Daemon) disablePolicy(req *nodecontrolpb.DisableNode) (*nodecontrolpb.PolicyResponse, error) {
+	nodeID := req.NodeId
 	d.policyMu.Lock()
 	existing, ok := d.policy[nodeID]
 	if !ok {
@@ -1329,7 +1328,7 @@ func (d *Daemon) disablePolicy(req *nodecontrolpb.DisableNodeRequest) (*nodecont
 	d.policyMu.Unlock()
 
 	resp := &nodecontrolpb.PolicyResponse{Ok: true, NodeId: nodeID, Enabled: false}
-	if req.GetStopNow() {
+	if req.StopNow {
 		if err := d.stopUnit(nodeID, false); err != nil {
 			resp.Ok = false
 			resp.Error = "policy disabled, but stop failed: " + err.Error()

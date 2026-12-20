@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"pneumo/pkg/actor"
-	directorypb "pneumo/pkg/pb/directory"
 	"pneumo/pkg/transport"
+	"pneumo/pkg/wire"
 )
 
 // directoryActor is the realm's discovery service, hosted at the reserved
@@ -16,11 +16,47 @@ import (
 // "__directory". It gossips the complete append-only realm directory to every
 // peer it knows. There is no per-entry delta and no consensus.
 
+type RealmInfo struct {
+	Realm    uint64 `cbor:"realm"`
+	RedisUrl string `cbor:"redis_url"`
+}
+
+func (r *RealmInfo) GetRealm() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.Realm
+}
+func (r *RealmInfo) GetRedisUrl() string {
+	if r == nil {
+		return ""
+	}
+	return r.RedisUrl
+}
+
+type DirectoryState struct {
+	SenderRealm uint64       `cbor:"sender_realm"`
+	Entries     []*RealmInfo `cbor:"entries"`
+}
+
+func (s *DirectoryState) GetSenderRealm() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.SenderRealm
+}
+func (s *DirectoryState) GetEntries() []*RealmInfo {
+	if s == nil {
+		return nil
+	}
+	return s.Entries
+}
+
 type directoryTickMsg struct{}
 type directoryStartMsg struct{}
 
 type directoryPeer struct {
-	info      *directorypb.RealmInfo
+	info      *RealmInfo
 	firstSeen time.Time
 	lastHeard time.Time
 	lastSent  time.Time
@@ -29,7 +65,7 @@ type directoryPeer struct {
 
 type directoryActor struct {
 	rt     *actor.Runtime
-	self   *directorypb.RealmInfo
+	self   *RealmInfo
 	selfID actor.ActorRef
 	log    *slog.Logger
 
@@ -46,7 +82,7 @@ type directoryActor struct {
 func newDirectoryActor(rt *actor.Runtime, cfg *Config, log *slog.Logger) *directoryActor {
 	d := &directoryActor{
 		rt:       rt,
-		self:     &directorypb.RealmInfo{Realm: rt.Realm(), RedisUrl: "redis://" + cfg.RedisIdentity},
+		self:     &RealmInfo{Realm: rt.Realm(), RedisUrl: "redis://" + cfg.RedisIdentity},
 		selfID:   rt.SystemRef(actor.SystemDirectoryActorID),
 		log:      log,
 		mailbox:  rt.NewMailbox("directory", rt.Epoch()),
@@ -55,7 +91,7 @@ func newDirectoryActor(rt *actor.Runtime, cfg *Config, log *slog.Logger) *direct
 		peers:    make(map[uint64]*directoryPeer),
 	}
 	now := time.Now()
-	d.peers[d.self.GetRealm()] = &directoryPeer{info: &directorypb.RealmInfo{Realm: d.self.GetRealm(), RedisUrl: d.self.GetRedisUrl()}, firstSeen: now, lastHeard: now}
+	d.peers[d.self.GetRealm()] = &directoryPeer{info: &RealmInfo{Realm: d.self.GetRealm(), RedisUrl: d.self.GetRedisUrl()}, firstSeen: now, lastHeard: now}
 	for _, seedURL := range cfg.DiscoverySeeds {
 		realm, err := transport.DefaultRedisRealm(seedURL)
 		if err != nil || realm == d.self.GetRealm() {
@@ -63,7 +99,7 @@ func newDirectoryActor(rt *actor.Runtime, cfg *Config, log *slog.Logger) *direct
 		}
 		_ = rt.InternRoute(seedURL)
 		d.peers[realm] = &directoryPeer{
-			info:      &directorypb.RealmInfo{Realm: realm, RedisUrl: seedURL},
+			info:      &RealmInfo{Realm: realm, RedisUrl: seedURL},
 			firstSeen: now,
 		}
 	}
@@ -88,7 +124,7 @@ func newDirectoryActor(rt *actor.Runtime, cfg *Config, log *slog.Logger) *direct
 }
 
 func (d *directoryActor) post(payload any) {
-	d.mailbox.Deliver(&actor.Message{Target: d.selfID, Type: "directory.internal", Payload: payload})
+	d.mailbox.Deliver(&actor.Message{Target: d.selfID, Payload: payload})
 }
 
 func (d *directoryActor) ticker() {
@@ -115,18 +151,23 @@ func (d *directoryActor) close() {
 }
 
 func (d *directoryActor) handle(_ context.Context, msg *actor.Message) error {
-	switch payload := msg.Payload.(type) {
+	switch msg.Payload.(type) {
 	case *directoryStartMsg:
 		d.syncAll(time.Now(), true)
+		return nil
 	case *directoryTickMsg:
 		d.syncAll(time.Now(), false)
-	case *directorypb.DirectoryState:
-		d.merge(payload, time.Now())
+		return nil
 	}
+	state, err := wire.DecodePayload[*DirectoryState](msg.Payload)
+	if err != nil {
+		return nil
+	}
+	d.merge(state, time.Now())
 	return nil
 }
 
-func (d *directoryActor) merge(state *directorypb.DirectoryState, now time.Time) {
+func (d *directoryActor) merge(state *DirectoryState, now time.Time) {
 	if senderRealm := state.GetSenderRealm(); senderRealm != 0 {
 		if peer, ok := d.peers[senderRealm]; ok && senderRealm != d.self.GetRealm() {
 			peer.lastHeard = now
@@ -150,7 +191,7 @@ func (d *directoryActor) merge(state *directorypb.DirectoryState, now time.Time)
 			continue
 		}
 		d.peers[actual] = &directoryPeer{
-			info:      &directorypb.RealmInfo{Realm: actual, RedisUrl: entry.GetRedisUrl()},
+			info:      &RealmInfo{Realm: actual, RedisUrl: entry.GetRedisUrl()},
 			firstSeen: now,
 		}
 		added = true
@@ -161,11 +202,11 @@ func (d *directoryActor) merge(state *directorypb.DirectoryState, now time.Time)
 }
 
 func (d *directoryActor) syncAll(now time.Time, force bool) {
-	entries := make([]*directorypb.RealmInfo, 0, len(d.peers))
+	entries := make([]*RealmInfo, 0, len(d.peers))
 	for _, peer := range d.peers {
-		entries = append(entries, &directorypb.RealmInfo{Realm: peer.info.GetRealm(), RedisUrl: peer.info.GetRedisUrl()})
+		entries = append(entries, &RealmInfo{Realm: peer.info.GetRealm(), RedisUrl: peer.info.GetRedisUrl()})
 	}
-	state := &directorypb.DirectoryState{SenderRealm: d.self.GetRealm(), Entries: entries}
+	state := &DirectoryState{SenderRealm: d.self.GetRealm(), Entries: entries}
 	for realm, peer := range d.peers {
 		if realm == d.self.GetRealm() || peer.dormant {
 			continue

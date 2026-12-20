@@ -11,10 +11,9 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
-	"google.golang.org/protobuf/proto"
 
 	"pneumo/pkg/actor"
-	pipelinepb "pneumo/pkg/pb/pipeline"
+	"pneumo/pkg/wire"
 )
 
 // Factories returns the actor factories for the pipeline example.
@@ -126,7 +125,7 @@ func (s *source) run(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		pipelinepb.NewRouterRef(target).TellRoute(&pipelinepb.TaskEvent{
+		actor.Tell(target, TaskEvent{
 			Id:          fmt.Sprintf("task-%06d", i),
 			Payload:     []byte("pipeline-payload"),
 			ShouldPanic: shouldPanic,
@@ -163,16 +162,23 @@ func newRouter(bc actor.BuildContext) (actor.Definition, error) {
 	if err != nil {
 		return actor.Definition{}, err
 	}
-	return actor.Definition{Handler: pipelinepb.NewRouterServer(&router{actorID: bc.ActorID, workers: refs})}, nil
+	r := &router{actorID: bc.ActorID, workers: refs}
+	return actor.Definition{Handler: actor.HandlerFunc(func(ctx context.Context, msg *actor.Message) error {
+		task, err := wire.DecodePayload[TaskEvent](msg.Payload)
+		if err != nil {
+			return nil
+		}
+		return r.route(ctx, task)
+	})}, nil
 }
 
-func (r *router) Route(ctx context.Context, msg *pipelinepb.TaskEvent) error {
+func (r *router) route(ctx context.Context, task TaskEvent) error {
 	i := r.next.Add(1) - 1
 	target, ok := actor.ResolveTarget(ctx, r.workers[i%uint64(len(r.workers))])
 	if !ok {
 		return nil
 	}
-	pipelinepb.NewWorkerRef(target).TellHandle(msg)
+	actor.Tell(target, task)
 	return nil
 }
 
@@ -189,10 +195,17 @@ func newWorker(bc actor.BuildContext) (actor.Definition, error) {
 	if err != nil {
 		return actor.Definition{}, err
 	}
-	return actor.Definition{Handler: pipelinepb.NewWorkerServer(&worker{actorID: bc.ActorID, id: bc.ActorName, aggregator: refs[0]})}, nil
+	w := &worker{actorID: bc.ActorID, id: bc.ActorName, aggregator: refs[0]}
+	return actor.Definition{Handler: actor.HandlerFunc(func(ctx context.Context, msg *actor.Message) error {
+		task, err := wire.DecodePayload[TaskEvent](msg.Payload)
+		if err != nil {
+			return nil
+		}
+		return w.handle(ctx, task)
+	})}, nil
 }
 
-func (w *worker) Handle(ctx context.Context, msg *pipelinepb.TaskEvent) error {
+func (w *worker) handle(ctx context.Context, msg TaskEvent) error {
 	if msg.ShouldPanic {
 		panic("injected failure")
 	}
@@ -200,7 +213,7 @@ func (w *worker) Handle(ctx context.Context, msg *pipelinepb.TaskEvent) error {
 	if !ok {
 		return nil
 	}
-	pipelinepb.NewAggregatorRef(target).TellRecord(&pipelinepb.TaskResult{
+	actor.Tell(target, TaskResult{
 		Id:       msg.Id,
 		WorkerId: w.id,
 		Status:   "ok",
@@ -226,7 +239,7 @@ type aggregator struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	tell func(actor.ActorRef, proto.Message)
+	tell func(actor.ActorRef, any)
 }
 
 func newAggregator(bc actor.BuildContext) (actor.Definition, error) {
@@ -248,10 +261,57 @@ func newAggregator(bc actor.BuildContext) (actor.Definition, error) {
 		tell:     bc.Tell,
 	}
 	return actor.Definition{
-		Handler: pipelinepb.NewAggregatorServer(a),
-		Init:    a.init,
-		Stop:    a.stop,
+		Handler: actor.HandlerFunc(func(ctx context.Context, msg *actor.Message) error {
+			kind, payload, err := decodeAggregatorPayload(msg.Payload)
+			if err != nil {
+				return nil
+			}
+			switch kind {
+			case "record":
+				a.record(payload.(TaskResult))
+			case "snapshot":
+				a.snapshot(payload.(StatsRequest))
+			}
+			return nil
+		}),
+		Init: a.init,
+		Stop: a.stop,
 	}, nil
+}
+
+// decodeAggregatorPayload distinguishes the two aggregator message shapes by
+// payload convention: a StatsRequest carries reply_* fields; TaskResult carries
+// id/worker_id/status.
+func decodeAggregatorPayload(payload any) (string, any, error) {
+	switch p := payload.(type) {
+	case TaskResult:
+		return "record", p, nil
+	case *TaskResult:
+		return "record", *p, nil
+	case StatsRequest:
+		return "snapshot", p, nil
+	case *StatsRequest:
+		return "snapshot", *p, nil
+	case wire.Raw:
+		var doc map[string]any
+		if err := wire.Unmarshal(p, &doc); err != nil {
+			return "", nil, err
+		}
+		if _, ok := doc["reply_to"]; ok {
+			var req StatsRequest
+			if err := wire.Unmarshal(p, &req); err != nil {
+				return "", nil, err
+			}
+			return "snapshot", req, nil
+		}
+		var res TaskResult
+		if err := wire.Unmarshal(p, &res); err != nil {
+			return "", nil, err
+		}
+		return "record", res, nil
+	default:
+		return "", nil, fmt.Errorf("pipeline: unexpected aggregator payload %T", payload)
+	}
 }
 
 func (a *aggregator) init(ctx context.Context) error {
@@ -284,25 +344,23 @@ func (a *aggregator) logSummary() {
 	)
 }
 
-func (a *aggregator) Record(_ context.Context, _ *pipelinepb.TaskResult) error {
+func (a *aggregator) record(_ TaskResult) {
 	a.received.Add(1)
 	a.completed.Add(1)
-	return nil
 }
 
-func (a *aggregator) Snapshot(_ context.Context, req *pipelinepb.StatsRequest) error {
-	if req.GetReplyActor() == 0 || a.tell == nil {
-		return nil
+func (a *aggregator) snapshot(req StatsRequest) {
+	if req.ReplyTo == nil || req.ReplyTo.Actor == 0 || a.tell == nil {
+		return
 	}
 	a.tell(actor.ActorRef{
-		Realm:   req.GetReplyRealm(),
-		Node:    req.GetReplyNode(),
-		ActorID: actor.ActorID(req.GetReplyActor()),
-	}, &pipelinepb.StatsSnapshot{
+		Realm:   req.ReplyTo.Realm,
+		Node:    req.ReplyTo.Node,
+		ActorID: actor.ActorID(req.ReplyTo.Actor),
+	}, StatsSnapshot{
 		Received:  a.received.Load(),
 		Completed: a.completed.Load(),
 	})
-	return nil
 }
 
 func (a *aggregator) stop(ctx context.Context) error {

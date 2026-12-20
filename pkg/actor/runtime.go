@@ -9,13 +9,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/reflect/protoregistry"
-
-	envelopepb "pneumo/pkg/pb/envelope"
-	registrypb "pneumo/pkg/pb/registry"
+	"pneumo/pkg/registryapi"
 	"pneumo/pkg/transport"
+	"pneumo/pkg/wire"
 )
 
 // LocalEntry is the directory record for a mailbox hosted by this runtime.
@@ -329,8 +325,8 @@ func (r *Runtime) RemoveLocal(actorID ActorID, reason string) (LocalEntry, bool)
 
 // Tell is fire-and-forget: it returns no status and never waits for the
 // consumer, mailbox space, or Redis.
-func Tell(target Target, msg proto.Message) {
-	if target == nil || msg == nil {
+func Tell(target Target, payload any) {
+	if target == nil || payload == nil {
 		return
 	}
 	rt := target.runtime()
@@ -341,7 +337,7 @@ func Tell(target Target, msg proto.Message) {
 	if !ok {
 		return
 	}
-	rt.dispatchRef(ref, msg)
+	rt.dispatchRef(ref, payload)
 }
 
 // InternRoute asks the transport to add a remote realm Redis URL to its
@@ -353,11 +349,7 @@ func (r *Runtime) InternRoute(rawURL string) error {
 	return r.tr.InternRoute(rawURL)
 }
 
-func (r *Runtime) dispatchRef(ref ActorRef, msg proto.Message) {
-	msgType := string(proto.MessageName(msg))
-	if msgType == "" {
-		return
-	}
+func (r *Runtime) dispatchRef(ref ActorRef, payload any) {
 	if ref.Realm == r.realm {
 		var entry LocalEntry
 		var ok bool
@@ -379,8 +371,7 @@ func (r *Runtime) dispatchRef(ref ActorRef, msg proto.Message) {
 		if local {
 			entry.deliver(&Message{
 				Target:  ref,
-				Type:    msgType,
-				Payload: msg,
+				Payload: payload,
 			})
 			r.metrics.TransportSent(r.nodeAlias, transport.ModeInMemory)
 			return
@@ -389,60 +380,37 @@ func (r *Runtime) dispatchRef(ref ActorRef, msg proto.Message) {
 	if r.tr == nil {
 		return
 	}
-	payload, err := proto.Marshal(msg)
+	encoded, err := wire.Marshal(payload)
 	if err != nil {
 		return
 	}
-	env := &envelopepb.Envelope{
-		Actor:   uint64(ref.ActorID),
-		MsgType: msgType,
-		Payload: payload,
-	}
-	if r.tr.Send(ref.Realm, ref.Node, env) {
+	if r.tr.Send(ref.Realm, ref.Node, uint64(ref.ActorID), encoded) {
 		r.metrics.TransportSent(r.nodeAlias, r.tr.Mode())
 	}
 }
 
-func (r *Runtime) handleEnvelope(node uint64, env *envelopepb.Envelope) {
-	if env == nil || env.GetActor() == 0 {
+func (r *Runtime) handleEnvelope(node, actorID uint64, payload []byte) {
+	if actorID == 0 {
 		return
 	}
-	actorID := ActorID(env.GetActor())
-	target := ActorRef{Realm: r.realm, Node: node, ActorID: actorID}
+	target := ActorRef{Realm: r.realm, Node: node, ActorID: ActorID(actorID)}
 	var entry LocalEntry
 	var ok bool
 	switch node {
 	case r.node:
-		entry, ok = r.LookupLocal(actorID)
+		entry, ok = r.LookupLocal(ActorID(actorID))
 	case 0:
-		entry, ok = r.LookupSystemLocal(actorID)
+		entry, ok = r.LookupSystemLocal(ActorID(actorID))
 	default:
 		return
 	}
 	if !ok {
 		return
 	}
-	raw, err := decodePayload(env.GetMsgType(), env.GetPayload())
-	if err != nil {
-		return
-	}
 	entry.deliver(&Message{
 		Target:  target,
-		Type:    env.GetMsgType(),
-		Payload: raw,
+		Payload: wire.Raw(payload),
 	})
-}
-
-func decodePayload(msgType string, payload []byte) (proto.Message, error) {
-	mt, err := protoregistry.GlobalTypes.FindMessageByName(protoreflect.FullName(msgType))
-	if err != nil {
-		return nil, err
-	}
-	msg := mt.New().Interface()
-	if err := proto.Unmarshal(payload, msg); err != nil {
-		return nil, err
-	}
-	return msg, nil
 }
 
 // WaitLocalName waits until a name is bound in this node's local registry.
@@ -486,19 +454,17 @@ func (r *Runtime) lookupRemoteName(ctx context.Context, nodeAlias, name string) 
 		r.RemoveLocal(replyID, "lookup")
 	}()
 	registryRef := ActorRef{Realm: nodeRealm, Node: nodeInstance, ActorID: SystemRegistryActorID}
-	Tell(r.Target(registryRef), &registrypb.LookupNameRequest{
-		Name:       name,
-		ReplyRealm: r.realm,
-		ReplyNode:  r.node,
-		ReplyActor: uint64(replyID),
+	Tell(r.Target(registryRef), registryapi.LookupNameRequest{
+		Name:    name,
+		ReplyTo: &wire.Address{Realm: r.realm, Node: r.node, Actor: uint64(replyID)},
 	})
 	for {
 		msg, err := replyMB.Dequeue(lookupCtx)
 		if err != nil {
 			return ActorRef{}, err
 		}
-		resp, ok := msg.Payload.(*registrypb.LookupNameResponse)
-		if !ok {
+		resp, err := wire.DecodePayload[*registryapi.LookupNameResponse](msg.Payload)
+		if err != nil {
 			continue
 		}
 		if !resp.GetFound() || resp.GetRealm() != nodeRealm || resp.GetNode() != nodeInstance || resp.GetActor() == 0 {

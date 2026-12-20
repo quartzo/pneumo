@@ -16,8 +16,8 @@ import (
 
 	"pneumo/pkg/actor"
 	"pneumo/pkg/observability"
-	towerpb "pneumo/pkg/pb/tower"
 	"pneumo/pkg/supervisor"
+	"pneumo/pkg/towerapi"
 	"pneumo/pkg/transport"
 )
 
@@ -278,30 +278,26 @@ func (t *Tower) Boot(ctx context.Context) error {
 			WorkDir:      t.workDir,
 			Env:          t.env,
 			OnActorStarted: func(v supervisor.ActorView) {
-				t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_ActorStarted{
-					ActorStarted: &towerpb.ActorStarted{
-						ApplicationId:  v.ApplicationID,
-						ActorId:        uint64(v.ActorID),
-						ActorName:      v.ActorName,
-						ActorType:      v.ActorType,
-						NodeId:         v.NodeID,
-						NodeInstanceId: v.Epoch,
-						RealmId:        t.rt.Realm(),
-					},
+				t.publish(&towerapi.TowerEvent{ActorStarted: &towerapi.ActorStarted{
+					ApplicationId:  v.ApplicationID,
+					ActorId:        uint64(v.ActorID),
+					ActorName:      v.ActorName,
+					ActorType:      v.ActorType,
+					NodeId:         v.NodeID,
+					NodeInstanceId: v.Epoch,
+					RealmId:        t.rt.Realm(),
 				}})
 			},
 			OnActorDown: func(v supervisor.ActorView, reason string) {
-				t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_ActorDown{
-					ActorDown: &towerpb.ActorDownEvent{
-						ApplicationId:  v.ApplicationID,
-						ActorId:        uint64(v.ActorID),
-						ActorName:      v.ActorName,
-						ActorType:      v.ActorType,
-						NodeId:         v.NodeID,
-						NodeInstanceId: v.Epoch,
-						Reason:         reason,
-						RealmId:        t.rt.Realm(),
-					},
+				t.publish(&towerapi.TowerEvent{ActorDown: &towerapi.ActorDownEvent{
+					ApplicationId:  v.ApplicationID,
+					ActorId:        uint64(v.ActorID),
+					ActorName:      v.ActorName,
+					ActorType:      v.ActorType,
+					NodeId:         v.NodeID,
+					NodeInstanceId: v.Epoch,
+					Reason:         reason,
+					RealmId:        t.rt.Realm(),
 				}})
 			},
 		})
@@ -357,12 +353,8 @@ func (t *Tower) Boot(ctx context.Context) error {
 		}()
 	}
 
-	t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_TransportMode{
-		TransportMode: &towerpb.TransportMode{NodeId: t.cfg.NodeID, Mode: transport.ModeInMemory},
-	}})
-	t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_TransportMode{
-		TransportMode: &towerpb.TransportMode{NodeId: t.cfg.NodeID, Mode: transport.ModeRedis},
-	}})
+	t.publish(&towerapi.TowerEvent{TransportMode: &towerapi.TransportMode{NodeId: t.cfg.NodeID, Mode: transport.ModeInMemory}})
+	t.publish(&towerapi.TowerEvent{TransportMode: &towerapi.TransportMode{NodeId: t.cfg.NodeID, Mode: transport.ModeRedis}})
 	return nil
 }
 
@@ -378,7 +370,7 @@ func (t *Tower) Run(ctx context.Context) error {
 	return nil
 }
 
-func (t *Tower) publish(ev *towerpb.TowerEvent) {
+func (t *Tower) publish(ev *towerapi.TowerEvent) {
 	t.bus.Publish(ev)
 	t.enqueueTowerEvent(ev)
 }
@@ -440,10 +432,10 @@ func (t *Tower) Snapshot() []ActorSnapshot {
 }
 
 // treeResponse builds the Tower snapshot sent to GetTreeRequest callers.
-func (t *Tower) treeResponse() *towerpb.GetTreeResponse {
-	resp := &towerpb.GetTreeResponse{NodeId: t.cfg.NodeID}
+func (t *Tower) treeResponse() *towerapi.GetTreeResponse {
+	resp := &towerapi.GetTreeResponse{NodeId: t.cfg.NodeID}
 	for _, a := range t.Snapshot() {
-		resp.Actors = append(resp.Actors, &towerpb.ActorNode{
+		resp.Actors = append(resp.Actors, &towerapi.ActorNode{
 			ApplicationId:  a.ApplicationID,
 			ActorId:        uint64(a.ActorID),
 			ActorName:      a.ActorName,

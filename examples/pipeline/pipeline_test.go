@@ -12,10 +12,10 @@ import (
 
 	"pneumo/pkg/actor"
 	"pneumo/pkg/observability"
-	pipelinepb "pneumo/pkg/pb/pipeline"
 	"pneumo/pkg/registry"
 	"pneumo/pkg/tower"
 	"pneumo/pkg/transport"
+	"pneumo/pkg/wire"
 )
 
 func quietLogger() *slog.Logger {
@@ -31,25 +31,22 @@ func askCompleted(t *testing.T, rt *actor.Runtime, target actor.Target, want uin
 		replyMB.Close()
 		rt.RemoveLocal(replyID, "test")
 	}()
-	agg := pipelinepb.NewAggregatorRef(target)
 	deadline := time.Now().Add(6 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
-		agg.TellSnapshot(&pipelinepb.StatsRequest{
-			ReplyRealm: rt.Realm(),
-			ReplyNode:  rt.NodeInstance(),
-			ReplyActor: uint64(replyID),
+		actor.Tell(target, StatsRequest{
+			ReplyTo: &wire.Address{Realm: rt.Realm(), Node: rt.NodeInstance(), Actor: uint64(replyID)},
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		msg, err := replyMB.Dequeue(ctx)
 		cancel()
 		if err == nil {
-			snap, ok := msg.Payload.(*pipelinepb.StatsSnapshot)
-			if !ok {
-				lastErr = fmt.Errorf("unexpected stats reply %T", msg.Payload)
+			snap, err := wire.DecodePayload[StatsSnapshot](msg.Payload)
+			if err != nil {
+				lastErr = fmt.Errorf("unexpected stats reply %T: %w", msg.Payload, err)
 				continue
 			}
-			received, completed = snap.GetReceived(), snap.GetCompleted()
+			received, completed = snap.Received, snap.Completed
 			if completed >= want {
 				return received, completed
 			}
