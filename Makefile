@@ -9,7 +9,7 @@ proto:
 	$(GO) build -o $(BIN)/protoc-gen-pneumo ./cmd/protoc-gen-pneumo
 	PATH="$(CURDIR)/$(BIN):$$PATH" $(PROTOC) -I proto \
 		--go_out=. --go_opt=module=pneumo \
-		proto/envelope.proto proto/tower.proto proto/pipeline.proto proto/registry.proto proto/directory.proto
+		proto/envelope.proto proto/tower.proto proto/pipeline.proto proto/registry.proto proto/directory.proto proto/nodecontrol.proto
 	PATH="$(CURDIR)/$(BIN):$$PATH" $(PROTOC) -I proto \
 		--pneumo_out=. --pneumo_opt=module=pneumo \
 		proto/pipeline.proto

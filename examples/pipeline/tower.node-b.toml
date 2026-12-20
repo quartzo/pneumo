@@ -1,0 +1,7 @@
+redis_url = "redis://127.0.0.1:6380"
+
+discovery_seeds = ["redis://127.0.0.1:6379"]
+
+[[node]]
+config = "pneumo.node-b.toml"
+auto_start = true

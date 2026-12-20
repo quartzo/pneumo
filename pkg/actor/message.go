@@ -30,6 +30,9 @@ const (
 	// SystemDirectoryActorID is the reserved ActorID, in the realm system
 	// namespace (node instance 0), of the discovery directory actor.
 	SystemDirectoryActorID ActorID = 3
+	// SystemTowerControllerActorID is the reserved realm system actor that
+	// authorizes node launches (policy and ad-hoc).
+	SystemTowerControllerActorID ActorID = 4
 )
 
 // ActorRef is the immutable numeric mailbox identity:

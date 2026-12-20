@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package pneumo.nodecontrol.v1;
+
+option go_package = "pneumo/pkg/pb/nodecontrol;nodecontrolpb";
+
+// Requests handled by the realm Tower controller at the reserved system
+// mailbox (realm, 0, SystemTowerControllerActorID).
+message StartNodeRequest {
+  string config_toml = 1;
+  string node_id = 2; // when config_toml is empty, start this configured policy node
+}
+
+message StartNodeResponse {
+  bool ok = 1;
+  string node_id = 2;
+  uint64 node_instance = 3;
+  string error = 4;
+}
+
+message StopNodeRequest {
+  string node_id = 1;
+}
+
+message StopNodeResponse {
+  bool ok = 1;
+  string error = 2;
+}
+
+message EnableNodeRequest {
+  string node_id = 1;
+  string config_toml = 2;
+  bool start_now = 3;
+}
+
+message DisableNodeRequest {
+  string node_id = 1;
+  bool stop_now = 2;
+}
+
+message PolicyResponse {
+  bool ok = 1;
+  string node_id = 2;
+  bool enabled = 3;
+  string error = 4;
+}
+
+message ListNodeStatusesRequest {}
+
+message NodeStatus {
+  string node_id = 1;
+  uint64 node_instance = 2;
+  bool auto_start = 3;
+  bool running = 4;
+}
+
+message ListNodeStatusesResponse {
+  repeated NodeStatus nodes = 1;
+}

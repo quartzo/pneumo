@@ -208,6 +208,12 @@ func SystemDirectoryRef(realm uint64) ActorRef {
 	return ActorRef{Realm: realm, Node: 0, ActorID: SystemDirectoryActorID}
 }
 
+// SystemControllerRef returns the well-known Tower controller mailbox of a
+// realm: (realm, 0, SystemTowerControllerActorID).
+func SystemControllerRef(realm uint64) ActorRef {
+	return ActorRef{Realm: realm, Node: 0, ActorID: SystemTowerControllerActorID}
+}
+
 func (r *Runtime) localAddress(id ActorID) *envelopepb.ActorAddress {
 	return &envelopepb.ActorAddress{Realm: r.realm, Node: r.node, Actor: uint64(id)}
 }
@@ -454,31 +460,40 @@ func (r *Runtime) dispatchRef(ref ActorRef, msg proto.Message, meta deliveryMeta
 	if msgType == "" {
 		return
 	}
-	if ref.Realm == r.realm && (ref.Node == r.node || ref.Node == 0) {
+	if ref.Realm == r.realm {
 		var entry LocalEntry
 		var ok bool
-		if ref.Node == 0 {
-			entry, ok = r.LookupSystemLocal(ref.ActorID)
-		} else {
+		local := false
+		switch {
+		case ref.Node == r.node:
 			entry, ok = r.LookupLocal(ref.ActorID)
+			local = true
+			if !ok {
+				return // same-node delivery never falls back to Redis
+			}
+		case ref.Node == 0:
+			// Realm system mailboxes are only local if this runtime hosts that
+			// system actor (normally the Tower daemon). Worker/admin runtimes
+			// must route them through Redis.
+			entry, ok = r.LookupSystemLocal(ref.ActorID)
+			local = ok
 		}
-		if !ok {
+		if local {
+			sender := meta.senderRef
+			if sender.IsZero() && meta.sender != 0 {
+				sender = r.LocalRef(meta.sender)
+			}
+			entry.deliver(&Message{
+				Target:        ref,
+				Type:          msgType,
+				Payload:       msg,
+				Sender:        sender,
+				CorrelationID: meta.correlationID,
+				ReplyTo:       meta.replyTo,
+			})
+			r.metrics.TransportSent(r.nodeAlias, transport.ModeInMemory)
 			return
 		}
-		sender := meta.senderRef
-		if sender.IsZero() && meta.sender != 0 {
-			sender = r.LocalRef(meta.sender)
-		}
-		entry.deliver(&Message{
-			Target:        ref,
-			Type:          msgType,
-			Payload:       msg,
-			Sender:        sender,
-			CorrelationID: meta.correlationID,
-			ReplyTo:       meta.replyTo,
-		})
-		r.metrics.TransportSent(r.nodeAlias, transport.ModeInMemory)
-		return
 	}
 	if r.tr == nil {
 		return

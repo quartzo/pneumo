@@ -1,0 +1,4 @@
+redis_url = "redis://127.0.0.1:6379"
+
+# No auto-start policy: nodes are started ad-hoc with:
+#   ./bin/pneumo up -c examples/pipeline/pneumo.monolith.toml

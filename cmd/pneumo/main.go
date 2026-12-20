@@ -6,8 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
-	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"sort"
@@ -16,10 +14,7 @@ import (
 	"time"
 
 	"pneumo/examples/pipeline"
-	"pneumo/pkg/actor"
-	"pneumo/pkg/observability"
 	towerpb "pneumo/pkg/pb/tower"
-	"pneumo/pkg/registry"
 	"pneumo/pkg/tower"
 	"pneumo/pkg/transport"
 )
@@ -35,6 +30,10 @@ func main() {
 		err = runUp(os.Args[2:])
 	case "tree":
 		err = runTree(os.Args[2:])
+	case "tower":
+		err = runTower(os.Args[2:])
+	case "node":
+		err = runNode(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -50,8 +49,48 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
-  pneumo up -c <config.toml>
-  pneumo tree [--redis redis://127.0.0.1:6379] [--node <node_id>]`)
+  pneumo tower -c <host.toml>
+  pneumo up -c <node.toml>                 # ad-hoc StartNode request to the realm Tower
+  pneumo node enable  (--node <id> | -c <node.toml>) [--now]
+  pneumo node disable --node <id> [--now]
+  pneumo node start   --node <id>
+  pneumo node stop    --node <id>
+  pneumo node status
+  pneumo tree [--redis redis://127.0.0.1:6379] [--node <node_id>]
+  (node commands accept --redis and --redis-identity; defaults: redis://127.0.0.1:6379)`)
+}
+
+func runTower(args []string) error {
+	fs := flag.NewFlagSet("tower", flag.ContinueOnError)
+	configPath := fs.String("c", "", "path to the realm Tower host TOML")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *configPath == "" {
+		return errors.New("tower: -c <host.toml> is required")
+	}
+	host, err := tower.LoadHostConfig(*configPath)
+	if err != nil {
+		return err
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	slog.SetDefault(logger)
+	daemon, err := tower.NewDaemon(host, pipeline.Factories(), logger)
+	if err != nil {
+		return err
+	}
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	logger.Info("pneumo tower starting",
+		"redis", host.RedisURL,
+		"redis_identity", host.RedisIdentity,
+		"config", *configPath,
+	)
+	if err := daemon.Run(sigCtx); err != nil {
+		return err
+	}
+	logger.Info("pneumo tower stopped")
+	return nil
 }
 
 func runUp(args []string) error {
@@ -63,90 +102,224 @@ func runUp(args []string) error {
 	if *configPath == "" {
 		return errors.New("up: -c <config.toml> is required")
 	}
-	cfg, err := tower.LoadConfig(*configPath)
+	raw, err := os.ReadFile(*configPath)
 	if err != nil {
 		return err
 	}
-
+	cfg, err := tower.ParseConfig(string(raw))
+	if err != nil {
+		return err
+	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
-
-	realm, err := transport.RedisRealmFromIdentity(cfg.RedisIdentity)
-	if err != nil {
-		return err
-	}
-	nodeInstance := transport.RandomNodeInstanceID()
-	metrics := observability.NewMetrics(cfg.NodeID)
-	tr, err := transport.NewRedis(transport.RedisConfig{
-		URL:          cfg.RedisURL,
-		Identity:     cfg.RedisIdentity,
-		Realm:        realm,
-		NodeInstance: nodeInstance,
-		NodeAlias:    cfg.NodeID,
-		Peers:        cfg.PeerURLs(),
-		Seeds:        cfg.DiscoverySeeds,
-		Logger:       logger,
-	})
-	if err != nil {
-		return err
-	}
-	transportCtx, stopTransport := context.WithCancel(context.Background())
-	defer stopTransport()
-	if err := tr.Start(transportCtx); err != nil {
-		return err
-	}
-	defer tr.Close()
-
-	rt := actor.NewRuntime(realm, nodeInstance, cfg.NodeID, tr, metrics)
-	nameRegistry := registry.NewService(rt)
-	defer nameRegistry.Close()
-	rt.SetNameRegistry(nameRegistry)
-	bus := observability.NewEventBus()
-	tw, err := tower.New(tower.Options{
-		Config:    cfg,
-		Runtime:   rt,
-		Metrics:   metrics,
-		Bus:       bus,
-		Factories: pipeline.Factories(),
-		Logger:    logger,
-	})
-	if err != nil {
-		return err
-	}
-
-	metricsLn, err := net.Listen("tcp", cfg.MetricsAddr)
-	if err != nil {
-		return fmt.Errorf("metrics listen %s: %w", cfg.MetricsAddr, err)
-	}
-	metricsSrv := &http.Server{Handler: metrics.Handler()}
-	go func() {
-		if err := metricsSrv.Serve(metricsLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("metrics server stopped", "err", err)
-		}
-	}()
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = metricsSrv.Shutdown(ctx)
-	}()
-
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
-	logger.Info("pneumo node starting",
-		"node_id", cfg.NodeID,
-		"node_instance_id", nodeInstance,
-		"realm_id", fmt.Sprintf("%016x", realm),
-		"redis", cfg.RedisURL,
-		"redis_identity", cfg.RedisIdentity,
-		"metrics", cfg.MetricsAddr,
-		"config", *configPath,
-	)
-	if err := tw.Run(sigCtx); err != nil {
+	startCtx, cancelStart := context.WithTimeout(sigCtx, cfg.BootTimeout.Duration+10*time.Second)
+	resp, err := tower.StartNodeAdHoc(startCtx, cfg, string(raw))
+	cancelStart()
+	if err != nil {
 		return err
 	}
-	logger.Info("pneumo node stopped", "node_id", cfg.NodeID)
+	if !resp.GetOk() {
+		return fmt.Errorf("tower rejected start: %s", resp.GetError())
+	}
+	logger.Info("node started by tower", "node_id", resp.GetNodeId(), "node_instance_id", resp.GetNodeInstance(), "redis", cfg.RedisURL)
+	<-sigCtx.Done()
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 10*time.Second)
+	sresp, err := tower.StopNodeAdHoc(stopCtx, cfg.RedisURL, cfg.RedisIdentity, resp.GetNodeId())
+	cancelStop()
+	if err != nil {
+		return err
+	}
+	if !sresp.GetOk() {
+		return fmt.Errorf("tower rejected stop: %s", sresp.GetError())
+	}
+	logger.Info("node stopped", "node_id", resp.GetNodeId())
 	return nil
+}
+
+func runNode(args []string) error {
+	if len(args) == 0 {
+		return errors.New("node: expected enable, disable, start, stop, or status")
+	}
+	switch args[0] {
+	case "enable":
+		return runNodeEnable(args[1:])
+	case "disable":
+		return runNodeDisable(args[1:])
+	case "start":
+		return runNodeStart(args[1:])
+	case "stop":
+		return runNodeStop(args[1:])
+	case "status", "list":
+		return runNodeStatus(args[1:])
+	default:
+		return fmt.Errorf("node: unknown subcommand %q", args[0])
+	}
+}
+
+func resolveIdentity(redisURL, identity string) (string, error) {
+	if identity != "" {
+		return identity, nil
+	}
+	return transport.DefaultRedisIdentity(redisURL)
+}
+
+func runNodeEnable(args []string) error {
+	fs := flag.NewFlagSet("node enable", flag.ContinueOnError)
+	alias := fs.String("node", "", "node alias")
+	configPath := fs.String("c", "", "node TOML to store in the policy")
+	now := fs.Bool("now", false, "start the node immediately")
+	redisURL := fs.String("redis", transport.DefaultRedisURL, "Redis URL of the realm")
+	identity := fs.String("redis-identity", "", "realm advertised identity (defaults from --redis)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	configTOML := ""
+	if *configPath != "" {
+		raw, err := os.ReadFile(*configPath)
+		if err != nil {
+			return err
+		}
+		configTOML = string(raw)
+	}
+	if *alias == "" && configTOML == "" {
+		return errors.New("node enable: --node or -c <node.toml> is required")
+	}
+	id, err := resolveIdentity(*redisURL, *identity)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := tower.EnableNode(ctx, *redisURL, id, *alias, configTOML, *now)
+	if err != nil {
+		return err
+	}
+	if !resp.GetOk() {
+		return fmt.Errorf("tower rejected enable: %s", resp.GetError())
+	}
+	fmt.Printf("enabled node %s\n", resp.GetNodeId())
+	if *now {
+		fmt.Printf("node %s start requested\n", resp.GetNodeId())
+	}
+	return nil
+}
+
+func runNodeDisable(args []string) error {
+	fs := flag.NewFlagSet("node disable", flag.ContinueOnError)
+	alias := fs.String("node", "", "node alias")
+	now := fs.Bool("now", false, "stop the node immediately")
+	redisURL := fs.String("redis", transport.DefaultRedisURL, "Redis URL of the realm")
+	identity := fs.String("redis-identity", "", "realm advertised identity (defaults from --redis)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *alias == "" {
+		return errors.New("node disable: --node is required")
+	}
+	id, err := resolveIdentity(*redisURL, *identity)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := tower.DisableNode(ctx, *redisURL, id, *alias, *now)
+	if err != nil {
+		return err
+	}
+	if !resp.GetOk() {
+		return fmt.Errorf("tower rejected disable: %s", resp.GetError())
+	}
+	fmt.Printf("disabled node %s\n", resp.GetNodeId())
+	return nil
+}
+
+func runNodeStart(args []string) error {
+	fs := flag.NewFlagSet("node start", flag.ContinueOnError)
+	alias := fs.String("node", "", "node alias")
+	redisURL := fs.String("redis", transport.DefaultRedisURL, "Redis URL of the realm")
+	identity := fs.String("redis-identity", "", "realm advertised identity (defaults from --redis)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *alias == "" {
+		return errors.New("node start: --node is required")
+	}
+	id, err := resolveIdentity(*redisURL, *identity)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := tower.StartNode(ctx, *redisURL, id, *alias)
+	if err != nil {
+		return err
+	}
+	if !resp.GetOk() {
+		return fmt.Errorf("tower rejected start: %s", resp.GetError())
+	}
+	fmt.Printf("started node %s (node_instance %d)\n", resp.GetNodeId(), resp.GetNodeInstance())
+	return nil
+}
+
+func runNodeStop(args []string) error {
+	fs := flag.NewFlagSet("node stop", flag.ContinueOnError)
+	alias := fs.String("node", "", "node alias to stop")
+	redisURL := fs.String("redis", transport.DefaultRedisURL, "Redis URL of the realm")
+	identity := fs.String("redis-identity", "", "realm advertised identity (defaults from --redis)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *alias == "" {
+		return errors.New("node stop: --node is required")
+	}
+	id, err := resolveIdentity(*redisURL, *identity)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := tower.StopNodeAdHoc(ctx, *redisURL, id, *alias)
+	if err != nil {
+		return err
+	}
+	if !resp.GetOk() {
+		return fmt.Errorf("tower rejected stop: %s", resp.GetError())
+	}
+	fmt.Printf("stopped node %s\n", *alias)
+	return nil
+}
+
+func runNodeStatus(args []string) error {
+	fs := flag.NewFlagSet("node status", flag.ContinueOnError)
+	redisURL := fs.String("redis", transport.DefaultRedisURL, "Redis URL of the realm")
+	identity := fs.String("redis-identity", "", "realm advertised identity (defaults from --redis)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	id, err := resolveIdentity(*redisURL, *identity)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	resp, err := tower.ListControllerNodes(ctx, *redisURL, id)
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "NODE\tRUNNING\tENABLED\tINSTANCE")
+	for _, node := range resp.GetNodes() {
+		instance := "-"
+		if node.GetRunning() {
+			instance = fmt.Sprintf("%016x", node.GetNodeInstance())
+		}
+		fmt.Fprintf(w, "%s\t%t\t%t\t%s\n", node.GetNodeId(), node.GetRunning(), node.GetAutoStart(), instance)
+	}
+	return w.Flush()
 }
 
 func runTree(args []string) error {

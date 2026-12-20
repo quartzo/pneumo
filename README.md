@@ -142,6 +142,52 @@ pkg/observability/          low-cardinality Prometheus metrics and event bus
 examples/pipeline/          Source -> Router -> Workers -> Aggregator PoC + TOMLs
 ```
 
+## Tower host: launch authority
+
+A realm Tower runs as a daemon (`pneumo tower -c host.toml`). It is the only component allowed to launch nodes:
+
+- allocates a fresh random `node_instance_id` for each launch (a node cannot choose its own);
+- enforces that the node config belongs to the Tower realm and overrides its Redis connection/identity with the host realm endpoint;
+- starts/stops in-process node runtimes (transport, runtime, registry, local Tower control actor, application roots, metrics);
+- runs the reserved realm system actors at `(realm, 0, SystemDirectoryActorID=3)` and `(realm, 0, SystemTowerControllerActorID=4)`;
+- owns the persistent boot policy (`[[node]] config=... auto_start=...`);
+- accepts ad-hoc `StartNodeRequest`/`StopNodeRequest`/`ListNodeStatusesRequest` messages at the reserved controller mailbox.
+
+### Node commands (systemd-like)
+
+```bash
+./bin/pneumo node enable  -c node-b.toml --now   # define/enable persistent auto-start and start now
+./bin/pneumo node enable  --node node-b          # enable an already stored node definition
+./bin/pneumo node disable --node node-b --now    # disable persistent auto-start and stop now
+./bin/pneumo node start   --node node-b          # start a configured node without changing policy
+./bin/pneumo node stop    --node node-b          # stop a running node without changing policy
+./bin/pneumo node status                         # list running state + enabled policy for all known nodes
+```
+
+`node` commands accept `--redis` and `--redis-identity` (default `redis://127.0.0.1:6379` derived identity). `enable`/`disable` write a `<host.toml>.policy.json` sidecar (override with `policy_file = "..."`), atomically, so enabled state and dynamically added node definitions survive Tower restarts. Static `[[node]]` entries in the host TOML remain the authoritative unit definition; the sidecar persists enable/disable overrides.
+
+Ad-hoc CLI:
+
+```bash
+./bin/pneumo up -c node.toml          # asks the realm Tower to start ephemerally; waits for Ctrl-C, then asks it to stop
+```
+
+`pneumo up` no longer starts a runtime by itself. If the realm Tower is not running, it fails. Directory/registry state and all node names are written only after the Tower authorizes and starts the node. Ad-hoc `up` does not alter persistent policy.
+
+### Management from actors
+
+The controller is an ordinary realm system actor mailbox, so application actors can perform the same management with `Ask`, with no special RPC channel:
+
+```go
+resp, err := tower.AskController(ctx, rt, &nodecontrolpb.DisableNodeRequest{
+    NodeId:  "node-b",
+    StopNow: true,
+})
+// resp is *nodecontrolpb.PolicyResponse
+```
+
+`AskController` sends the request from the calling actor's runtime to `(realm, 0, SystemTowerControllerActorID)`; `EnableNodeRequest`, `StartNodeRequest`, `StopNodeRequest`, `DisableNodeRequest` and `ListNodeStatusesRequest` are all handled there. Access control is currently all-or-nothing within the realm.
+
 ## Running the PoC
 
 Requirements: Go 1.27.5+ and Redis reachable at `redis://127.0.0.1:6379` (or configured `redis_url`).
@@ -158,29 +204,42 @@ redis-server --port 6379
 
 ### 1. Monolith, everything in memory
 
+Start the realm Tower (policy with no auto-start nodes):
+
+```bash
+./bin/pneumo tower -c examples/pipeline/tower.monolith.toml
+```
+
+In another terminal, send an ad-hoc start request and keep it attached until `Ctrl-C`:
+
 ```bash
 ./bin/pneumo up -c examples/pipeline/pneumo.monolith.toml
 ```
 
-All actors run in one node runtime; since every target is local, application traffic uses the in-memory fast path. Source sends 120 `TaskEvent` messages, every 17th with `should_panic=true`: 7 panics and typically 113 completed results. Aggregator logs a summary once per second.
+The Tower allocates `node_instance_id`, launches the node in-process, and stops it when `pneumo up` receives `Ctrl-C`. All actors run in one node runtime and application traffic uses the in-memory fast path. Source sends 120 tasks, every 17th with `should_panic=true`: 7 panics and typically 113 completed results.
 
-### 2. Distributed across two terminals via Redis
+### 2. Distributed cold start across two realms via Tower policy
 
-Each node has its own Redis realm:
+Start one Redis per machine/realm:
 
 ```bash
-# realm A / node-a
 redis-server --port 6379 --save '' --appendonly no --daemonize yes
-# realm B / node-b
 redis-server --port 6380 --save '' --appendonly no --daemonize yes
-
-# terminal A
-./bin/pneumo up -c examples/pipeline/pneumo.node-a.toml
-# terminal B
-./bin/pneumo up -c examples/pipeline/pneumo.node-b.toml
 ```
 
-Node A uses Redis `6379`; node B uses Redis `6380` and advertises identity `127.0.0.1:6380`. Their configs list each other under `[[peers]]` (`node_id` + `redis_url`). `Source`, `Router`, and `Aggregator` run on A; Workers run on B. The Router resolves Worker names through B's Redis directory and B's registry, then publishes directly on B's Redis. Results are published back on A's Redis. No Redis is shared between the machines/realms.
+Terminal A (realm A, auto-starts `pneumo.node-a.toml`):
+
+```bash
+./bin/pneumo tower -c examples/pipeline/tower.node-a.toml
+```
+
+Terminal B (realm B, auto-starts `pneumo.node-b.toml`):
+
+```bash
+./bin/pneumo tower -c examples/pipeline/tower.node-b.toml
+```
+
+Each Tower loads its persistent `[[node]]` policy, allocates the node instance, and launches the node. The host configs also declare each other under `discovery_seeds`. There is no shared Redis: A uses `6379`, B uses `6380`; cross-realm envelopes are published directly on the destination Redis using configured peers and verified route hints.
 
 ### 3. Live tree and metrics
 
@@ -270,6 +329,20 @@ node = "host-a"
 - `[actor.params]` is passed to the actor factory without interpretation.
 - The actor name `__tower` is reserved for the Tower system actor.
 
+### Tower host config
+
+```toml
+redis_url = "redis://127.0.0.1:6380"
+# redis_identity defaults from redis_url; loopback:6379 -> <hostname>:6379
+discovery_seeds = ["redis://127.0.0.1:6379"]
+
+[[node]]
+config = "pneumo.node-b.toml"   # path relative to this host TOML
+auto_start = true               # false = only ad-hoc start requests
+```
+
+The host endpoint (`redis_url`/`redis_identity`) always wins: a node config cannot point its runtime at another Redis or choose another advertised realm identity.
+
 ## Tests
 
 ```bash
@@ -277,8 +350,8 @@ make test
 # equivalent to: go test -race ./...
 ```
 
-Coverage includes: unbounded FIFO mailbox, numeric ActorRef, multiple names per actor, Monitor/DOWN, Ask timeout, panic isolation, supervisor strategies and escalation, multiple independent root applications, Redis Pub/Sub delivery, realm identity/hash canonicalization, per-pair publish queues, node alias directory, cross-realm routing and route hints, remote registry lookup, full-state DirectoryActor discovery, Tower control messages, and the distributed PoC using two independent miniredis realms.
+Coverage includes: unbounded FIFO mailbox, numeric ActorRef, multiple names per actor, Monitor/DOWN, Ask timeout, panic isolation, supervisor strategies and escalation, multiple independent root applications, Redis Pub/Sub delivery, realm identity/hash canonicalization, per-pair publish queues, node alias directory, cross-realm routing and route hints, remote registry lookup, full-state DirectoryActor discovery, Tower-authoritative policy/ad-hoc node launch and stop, persistent enable/disable policy across Tower restarts, actor-initiated management via Ask, duplicate-launch rejection, Tower control messages, and the distributed PoC using two independent miniredis realms.
 
 ## Out of scope for v0
 
-Tower-authoritative node launch (policy/ad-hoc and leases), distributed/replicated registry, manual non-persistent application start, runtime backpressure, delivery guarantees, persistence/replay, cross-node supervision/shutdown, hot code upgrade, HTTP/ASGI, and external brokers other than Redis.
+Automatic restart of whole nodes by the Tower host, per-actor access control for management, distributed/replicated registry, runtime backpressure, delivery guarantees, persistence/replay, cross-node supervision/shutdown, hot code upgrade, HTTP/ASGI, and external brokers other than Redis.

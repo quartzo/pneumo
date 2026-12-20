@@ -26,13 +26,14 @@ import (
 const towerActorName = "__tower"
 
 type Options struct {
-	Config    *Config
-	Runtime   *actor.Runtime
-	Metrics   actor.Metrics
-	Bus       *observability.EventBus
-	Factories map[string]actor.Factory
-	Logger    *slog.Logger
-	Now       func() time.Time
+	Config           *Config
+	Runtime          *actor.Runtime
+	Metrics          actor.Metrics
+	Bus              *observability.EventBus
+	Factories        map[string]actor.Factory
+	Logger           *slog.Logger
+	Now              func() time.Time
+	DisableDirectory bool // worker nodes: realm DirectoryActor belongs to the Tower host
 }
 
 type Tower struct {
@@ -107,7 +108,9 @@ func New(opts Options) (*Tower, error) {
 		rootSpecs: rootSpecs,
 	}
 	t.startAPIActor()
-	t.directory = newDirectoryActor(t.rt, cfg, logger)
+	if !opts.DisableDirectory {
+		t.directory = newDirectoryActor(t.rt, cfg, logger)
+	}
 	return t, nil
 }
 

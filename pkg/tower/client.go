@@ -11,6 +11,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"pneumo/pkg/actor"
+	nodecontrolpb "pneumo/pkg/pb/nodecontrol"
 	towerpb "pneumo/pkg/pb/tower"
 	"pneumo/pkg/transport"
 )
@@ -219,4 +220,133 @@ func WatchEvents(ctx context.Context, redisURL, nodeAlias string, handle func(*t
 			return ctx.Err()
 		}
 	}
+}
+
+// ---- Tower controller client ------------------------------------------------
+
+// AskController sends a management request to the realm Tower controller as an
+// ordinary actor Ask. The controller is the reserved realm system mailbox
+// (realm, 0, SystemTowerControllerActorID); any actor runtime in the realm can
+// use it to start/stop nodes or change persistent policy.
+func AskController(ctx context.Context, rt *actor.Runtime, req proto.Message) (proto.Message, error) {
+	if rt == nil {
+		return nil, fmt.Errorf("tower: runtime is required")
+	}
+	return actor.Ask(ctx, rt.Target(actor.SystemControllerRef(rt.Realm())), req)
+}
+
+func adminAsk(ctx context.Context, redisURL, identity string, req proto.Message) (proto.Message, error) {
+	if redisURL == "" {
+		redisURL = transport.DefaultRedisURL
+	}
+	if identity == "" {
+		var err error
+		identity, err = transport.DefaultRedisIdentity(redisURL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	realm, err := transport.RedisRealmFromIdentity(identity)
+	if err != nil {
+		return nil, err
+	}
+	nodeInstance := transport.RandomNodeInstanceID()
+	tr, err := transport.NewRedis(transport.RedisConfig{
+		URL: redisURL, Identity: identity, Realm: realm, NodeInstance: nodeInstance,
+	})
+	if err != nil {
+		return nil, err
+	}
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := tr.Start(baseCtx); err != nil {
+		return nil, err
+	}
+	defer tr.Close()
+	rt := actor.NewRuntime(realm, nodeInstance, "cli-admin", tr, actor.NoopMetrics{})
+	return AskController(ctx, rt, req)
+}
+
+// StartNodeAdHoc sends a StartNodeRequest to the realm Tower controller. The
+// Tower parses the node TOML, allocates node_instance_id, and starts the node.
+func StartNodeAdHoc(ctx context.Context, cfg *Config, configTOML string) (*nodecontrolpb.StartNodeResponse, error) {
+	msg, err := adminAsk(ctx, cfg.RedisURL, cfg.RedisIdentity, &nodecontrolpb.StartNodeRequest{ConfigToml: configTOML})
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := msg.(*nodecontrolpb.StartNodeResponse)
+	if !ok {
+		return nil, fmt.Errorf("tower: unexpected start response %T", msg)
+	}
+	return resp, nil
+}
+
+func StopNodeAdHoc(ctx context.Context, redisURL, identity, alias string) (*nodecontrolpb.StopNodeResponse, error) {
+	msg, err := adminAsk(ctx, redisURL, identity, &nodecontrolpb.StopNodeRequest{NodeId: alias})
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := msg.(*nodecontrolpb.StopNodeResponse)
+	if !ok {
+		return nil, fmt.Errorf("tower: unexpected stop response %T", msg)
+	}
+	return resp, nil
+}
+
+// StartNode asks the Tower to start a node from its stored policy by alias.
+func StartNode(ctx context.Context, redisURL, identity, nodeID string) (*nodecontrolpb.StartNodeResponse, error) {
+	msg, err := adminAsk(ctx, redisURL, identity, &nodecontrolpb.StartNodeRequest{NodeId: nodeID})
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := msg.(*nodecontrolpb.StartNodeResponse)
+	if !ok {
+		return nil, fmt.Errorf("tower: unexpected start response %T", msg)
+	}
+	return resp, nil
+}
+
+// EnableNode persists the enabled/auto-start policy for a node. When
+// configTOML is non-empty it also stores the node definition; startNow starts
+// the node immediately if it is not already running.
+func EnableNode(ctx context.Context, redisURL, identity, nodeID, configTOML string, startNow bool) (*nodecontrolpb.PolicyResponse, error) {
+	msg, err := adminAsk(ctx, redisURL, identity, &nodecontrolpb.EnableNodeRequest{
+		NodeId: nodeID, ConfigToml: configTOML, StartNow: startNow,
+	})
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := msg.(*nodecontrolpb.PolicyResponse)
+	if !ok {
+		return nil, fmt.Errorf("tower: unexpected enable response %T", msg)
+	}
+	return resp, nil
+}
+
+// DisableNode persists the disabled policy for a node. stopNow stops a
+// running node immediately.
+func DisableNode(ctx context.Context, redisURL, identity, nodeID string, stopNow bool) (*nodecontrolpb.PolicyResponse, error) {
+	msg, err := adminAsk(ctx, redisURL, identity, &nodecontrolpb.DisableNodeRequest{
+		NodeId: nodeID, StopNow: stopNow,
+	})
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := msg.(*nodecontrolpb.PolicyResponse)
+	if !ok {
+		return nil, fmt.Errorf("tower: unexpected disable response %T", msg)
+	}
+	return resp, nil
+}
+
+func ListControllerNodes(ctx context.Context, redisURL, identity string) (*nodecontrolpb.ListNodeStatusesResponse, error) {
+	msg, err := adminAsk(ctx, redisURL, identity, &nodecontrolpb.ListNodeStatusesRequest{})
+	if err != nil {
+		return nil, err
+	}
+	resp, ok := msg.(*nodecontrolpb.ListNodeStatusesResponse)
+	if !ok {
+		return nil, fmt.Errorf("tower: unexpected list response %T", msg)
+	}
+	return resp, nil
 }
