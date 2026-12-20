@@ -57,7 +57,17 @@ func newTestRuntime() *Runtime {
 	return rt
 }
 
-func startTestActor(t *testing.T, rt *Runtime, name, typ string, handler Handler) ActorRef {
+func consumeAll(ctx context.Context, ac *ActorContext) error {
+	for {
+		msg, err := ac.Next(ctx)
+		if err != nil {
+			return nil
+		}
+		ac.Consume(msg)
+	}
+}
+
+func startTestActor(t *testing.T, rt *Runtime, name, typ string, behavior func(context.Context, *ActorContext) error) ActorRef {
 	t.Helper()
 	id := rt.NextActorID()
 	mb := rt.NewMailbox(typ, rt.Epoch())
@@ -69,7 +79,8 @@ func startTestActor(t *testing.T, rt *Runtime, name, typ string, handler Handler
 		ActorType: typ,
 		NodeID:    rt.NodeID(),
 		Mailbox:   mb,
-		Handler:   handler,
+		Runtime:   rt,
+		Behavior:  behavior,
 		Metrics:   NoopMetrics{},
 	}
 	done := make(chan struct{})
@@ -134,9 +145,7 @@ func TestTellLocalFastPathAndNumericRefs(t *testing.T) {
 
 func TestActorCanBindMultipleWellKnownNames(t *testing.T) {
 	rt := newTestRuntime()
-	ref := startTestActor(t, rt, "worker-0", "worker", HandlerFunc(func(context.Context, *Message) error {
-		return nil
-	}))
+	ref := startTestActor(t, rt, "worker-0", "worker", consumeAll)
 	if !rt.BindName(ref.ActorID, "workers") || !rt.BindName(ref.ActorID, "pool-primary") {
 		t.Fatal("BindName failed")
 	}
@@ -181,11 +190,12 @@ func TestMonitorDeliversDownAndStopsWithIncarnation(t *testing.T) {
 	targetRef := rt.LocalRef(targetID)
 	rt.RemoveLocal(targetID, "panic")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	msg, err := observerMB.Dequeue(ctx)
+	msg, err := observerMB.Next(ctx)
 	cancel()
 	if err != nil {
 		t.Fatalf("observer did not receive DOWN: %v", err)
 	}
+	observerMB.Consume(msg)
 	down, ok := msg.Payload.(*MonitorDown)
 	if !ok || down.Ref != ref || down.Target != targetRef || down.Reason != "panic" {
 		t.Fatalf("DOWN = %#v", msg.Payload)
@@ -230,9 +240,13 @@ func TestLoopRecoversPanicAndReturnsCrash(t *testing.T) {
 			ActorType: "boom",
 			NodeID:    rt.NodeID(),
 			Mailbox:   mb,
-			Handler: HandlerFunc(func(context.Context, *Message) error {
+			Runtime:   rt,
+			Behavior: func(ctx context.Context, ac *ActorContext) error {
+				if _, err := ac.Next(ctx); err != nil {
+					return nil
+				}
 				panic("injected failure")
-			}),
+			},
 			Metrics: NoopMetrics{},
 		}
 		crashes <- loop.Run(context.Background())
@@ -247,5 +261,50 @@ func TestLoopRecoversPanicAndReturnsCrash(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("panic did not terminate the loop")
+	}
+}
+
+func TestActorNextConsumeImplicitSave(t *testing.T) {
+	rt := newTestRuntime()
+	replies := make(chan string, 8)
+	replyID := rt.NextActorID()
+	replyMB := rt.NewMailbox("reply", rt.Epoch())
+	rt.RegisterLocal(replyID, "reply", "reply", replyMB, StateRunning)
+	defer replyMB.Close()
+	go func() {
+		for {
+			msg, err := replyMB.Next(context.Background())
+			if err != nil {
+				return
+			}
+			replies <- msg.Payload.(string)
+			replyMB.Consume(msg)
+		}
+	}()
+
+	startTestActor(t, rt, "selective", "selective", func(ctx context.Context, ac *ActorContext) error {
+		for {
+			msg, err := ac.Next(ctx)
+			if err != nil {
+				return nil
+			}
+			value, ok := msg.Payload.(string)
+			if !ok || value != "want" {
+				continue // implicit save; checked again after consume resets cursor
+			}
+			Tell(rt.Target(rt.LocalRef(replyID)), "got:"+value)
+			ac.Consume(msg)
+		}
+	})
+	Tell(rt.NameTarget("selective"), "skip1")
+	Tell(rt.NameTarget("selective"), "want")
+	Tell(rt.NameTarget("selective"), "skip2")
+	select {
+	case got := <-replies:
+		if got != "got:want" {
+			t.Fatalf("reply = %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("selective actor did not handle matching message")
 	}
 }

@@ -309,11 +309,11 @@ func TestActorCanManageNodesThroughTowerController(t *testing.T) {
 	replyID := appRt.NextActorID()
 	replyMB := appRt.NewMailbox("reply", appRt.Epoch())
 	replyCh := make(chan actor.Message, 4)
-	setupActor := func(id actor.ActorID, typ string, mb *actor.Mailbox, handler actor.HandlerFunc) func() {
+	setupActor := func(id actor.ActorID, typ string, mb *actor.Mailbox, behavior func(context.Context, *actor.ActorContext) error) func() {
 		appRt.RegisterLocal(id, "", typ, mb, actor.StateStarting)
 		appRt.SetLocalState(id, actor.StateRunning)
 		ctx, cancel := context.WithCancel(context.Background())
-		loop := &actor.Loop{ActorID: id, ActorType: typ, NodeID: "manager-node", Mailbox: mb, Metrics: actor.NoopMetrics{}, Handler: handler}
+		loop := &actor.Loop{ActorID: id, ActorType: typ, NodeID: "manager-node", Mailbox: mb, Runtime: appRt, Metrics: actor.NoopMetrics{}, Behavior: behavior}
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -325,7 +325,7 @@ func TestActorCanManageNodesThroughTowerController(t *testing.T) {
 			<-done
 		}
 	}
-	cleanupReply := setupActor(replyID, "reply", replyMB, actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
+	cleanupReply := setupActor(replyID, "reply", replyMB, runEach(func(msg *actor.Message) error {
 		replyCh <- *msg
 		return nil
 	}))
@@ -333,7 +333,7 @@ func TestActorCanManageNodesThroughTowerController(t *testing.T) {
 
 	mgmtID := appRt.NextActorID()
 	mgmtMB := appRt.NewMailbox("manager", appRt.Epoch())
-	cleanupMgmt := setupActor(mgmtID, "manager", mgmtMB, actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
+	cleanupMgmt := setupActor(mgmtID, "manager", mgmtMB, runEach(func(msg *actor.Message) error {
 		cmd, ok := msg.Payload.(string)
 		if !ok {
 			return nil
@@ -699,9 +699,16 @@ func TestNodeHelperProcess(_ *testing.T) {
 	factories := map[string]actor.Factory{
 		"crasher": func(actor.BuildContext) (actor.Definition, error) {
 			return actor.Definition{
-				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) error {
-					panic("boom")
-				}),
+				Run: func(ctx context.Context, ac *actor.ActorContext) error {
+					for {
+						msg, err := ac.Next(ctx)
+						if err != nil {
+							return nil
+						}
+						ac.Consume(msg)
+						panic("boom")
+					}
+				},
 			}, nil
 		},
 		"envprobe": func(bc actor.BuildContext) (actor.Definition, error) {
@@ -715,9 +722,7 @@ func TestNodeHelperProcess(_ *testing.T) {
 				}
 			}
 			return actor.Definition{
-				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) error {
-					return nil
-				}),
+				Run: runEach(func(*actor.Message) error { return nil }),
 			}, nil
 		},
 	}

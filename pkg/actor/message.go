@@ -6,14 +6,6 @@ import (
 	"time"
 )
 
-// ErrUnknownMessage is returned by generated adapters for message types they
-// do not handle.
-var ErrUnknownMessage = errorString("actor: unknown message type")
-
-type errorString string
-
-func (e errorString) Error() string { return string(e) }
-
 // ActorID is the runtime identity of one actor incarnation. It is allocated
 // monotonically by the owning node and is never a well-known name.
 type ActorID uint64
@@ -99,21 +91,6 @@ type Message struct {
 	Payload any
 }
 
-// Handler processes one delivery. Messages are fire-and-forget Tell
-// deliveries; an actor that needs to reply defines reply messages in its own
-// protocol and sends them with Tell. Payload is a native value on local
-// delivery or wire.Raw on remote delivery.
-type Handler interface {
-	Handle(ctx context.Context, msg *Message) error
-}
-
-// HandlerFunc adapts a function to Handler.
-type HandlerFunc func(ctx context.Context, msg *Message) error
-
-func (f HandlerFunc) Handle(ctx context.Context, msg *Message) error {
-	return f(ctx, msg)
-}
-
 // Metrics is the subset of observability owned by the actor runtime.
 type Metrics interface {
 	MailboxDepthChanged(nodeID, actorType string, delta int)
@@ -152,11 +129,13 @@ type BuildContext struct {
 	Tell func(ref ActorRef, payload any)
 }
 
-// Definition is the lifecycle surface a factory provides to the Tower.
+// Definition is the lifecycle surface a factory provides to the Tower. Run is
+// the actor behavior loop: it owns its receive loop and consumes messages via
+// ActorContext.Next/Consume.
 type Definition struct {
-	Handler Handler
-	Init    func(ctx context.Context) error
-	Stop    func(ctx context.Context) error
+	Run  func(ctx context.Context, ac *ActorContext) error
+	Init func(ctx context.Context) error
+	Stop func(ctx context.Context) error
 }
 
 type Factory func(BuildContext) (Definition, error)

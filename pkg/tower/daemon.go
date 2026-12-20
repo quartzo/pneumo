@@ -399,8 +399,18 @@ func (d *Daemon) Run(ctx context.Context) error {
 		ActorType: "tower-controller",
 		NodeID:    "tower",
 		Mailbox:   d.controllerMailbox,
-		Handler:   actor.HandlerFunc(d.handleControl),
+		Runtime:   d.rt,
 		Metrics:   actor.NoopMetrics{},
+		Behavior: func(ctx context.Context, ac *actor.ActorContext) error {
+			for {
+				msg, err := ac.Next(ctx)
+				if err != nil {
+					return nil
+				}
+				d.handleControl(msg)
+				ac.Consume(msg)
+			}
+		},
 	}
 	go func() {
 		defer close(d.controllerDone)
@@ -528,10 +538,10 @@ func (d *Daemon) replyControl(target *wire.Address, resp any) {
 	actor.Tell(d.rt.Target(ref), resp)
 }
 
-func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) error {
+func (d *Daemon) handleControl(msg *actor.Message) {
 	decoded, err := nodecontrolpb.DecodeRequest(msg.Payload)
 	if err != nil || decoded == nil {
-		return nil
+		return
 	}
 	switch req := decoded.(type) {
 	case *nodecontrolpb.StartNode:
@@ -541,7 +551,7 @@ func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) error {
 			entry := d.policyFor(req.NodeId)
 			if entry == nil {
 				d.replyControl(req.ReplyTo, &nodecontrolpb.StartNodeResponse{Ok: false, Error: fmt.Sprintf("node %q is not configured", req.NodeId)})
-				return nil
+				return
 			}
 			configTOML = entry.ConfigTOML
 			overrides = entry.launchOverrides()
@@ -549,7 +559,7 @@ func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) error {
 		unit, err := d.startUnit(context.Background(), configTOML, true, overrides)
 		if err != nil {
 			d.replyControl(req.ReplyTo, &nodecontrolpb.StartNodeResponse{Ok: false, Error: err.Error()})
-			return nil
+			return
 		}
 		d.replyControl(req.ReplyTo, &nodecontrolpb.StartNodeResponse{Ok: true, NodeId: unit.alias, NodeInstance: unit.nodeInstance})
 
@@ -570,14 +580,14 @@ func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) error {
 	case *nodecontrolpb.StopNode:
 		if err := d.stopUnit(req.NodeId, true); err != nil {
 			d.replyControl(req.ReplyTo, &nodecontrolpb.StopNodeResponse{Ok: false, Error: err.Error()})
-			return nil
+			return
 		}
 		d.replyControl(req.ReplyTo, &nodecontrolpb.StopNodeResponse{Ok: true})
 
 	case *nodecontrolpb.ListNodes:
 		d.replyControl(req.ReplyTo, d.listStatuses())
 	}
-	return nil
+	return
 }
 
 func (d *Daemon) listStatuses() *nodecontrolpb.ListNodeStatusesResponse {

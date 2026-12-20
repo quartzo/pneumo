@@ -73,10 +73,11 @@ func TestServiceAnswersLookupMessages(t *testing.T) {
 			Name:    name,
 			ReplyTo: &wire.Address{Realm: rt.Realm(), Node: rt.NodeInstance(), Actor: uint64(replyID)},
 		})
-		msg, err := replyMB.Dequeue(ctx)
+		msg, err := replyMB.Next(ctx)
 		if err != nil {
 			t.Fatalf("lookup %q: %v", name, err)
 		}
+		replyMB.Consume(msg)
 		resp, ok := msg.Payload.(*registryapi.LookupNameResponse)
 		if !ok {
 			t.Fatalf("lookup %q response = %#v", name, msg.Payload)

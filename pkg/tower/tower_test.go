@@ -49,6 +49,21 @@ func quietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+func runEach(fn func(*actor.Message) error) func(context.Context, *actor.ActorContext) error {
+	return func(ctx context.Context, ac *actor.ActorContext) error {
+		for {
+			msg, err := ac.Next(ctx)
+			if err != nil {
+				return nil
+			}
+			if err := fn(msg); err != nil {
+				return err
+			}
+			ac.Consume(msg)
+		}
+	}
+}
+
 func newTestTower(t *testing.T, cfgText string, factories map[string]actor.Factory, metrics actor.Metrics, now func() time.Time) (*Tower, *actor.Runtime) {
 	t.Helper()
 	cfg, err := ParseConfig(cfgText)
@@ -116,7 +131,7 @@ func flakyFactories(t *testing.T, created map[string]int, mu *sync.Mutex) map[st
 			created[bc.ActorName]++
 			mu.Unlock()
 			return actor.Definition{
-				Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
+				Run: runEach(func(msg *actor.Message) error {
 					if v, ok := msg.Payload.(string); ok && v == "panic" {
 						panic("injected failure")
 					}
@@ -544,7 +559,7 @@ node = "n1"
 	factories := map[string]actor.Factory{
 		"probe": func(bc actor.BuildContext) (actor.Definition, error) {
 			return actor.Definition{
-				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) error { return nil }),
+				Run: runEach(func(*actor.Message) error { return nil }),
 				Init: func(context.Context) error {
 					record("init:" + bc.ActorName)
 					return nil
@@ -615,7 +630,7 @@ node = "n1"
 			created[bc.ActorName]++
 			mu.Unlock()
 			def := actor.Definition{
-				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) error { return nil }),
+				Run: runEach(func(*actor.Message) error { return nil }),
 			}
 			if bc.ActorName == "b" {
 				def.Init = func(ctx context.Context) error {

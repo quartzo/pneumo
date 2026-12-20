@@ -459,14 +459,16 @@ func (r *Runtime) lookupRemoteName(ctx context.Context, nodeAlias, name string) 
 		ReplyTo: &wire.Address{Realm: r.realm, Node: r.node, Actor: uint64(replyID)},
 	})
 	for {
-		msg, err := replyMB.Dequeue(lookupCtx)
+		msg, err := replyMB.Next(lookupCtx)
 		if err != nil {
 			return ActorRef{}, err
 		}
 		resp, err := wire.DecodePayload[*registryapi.LookupNameResponse](msg.Payload)
 		if err != nil {
+			replyMB.Consume(msg)
 			continue
 		}
+		replyMB.Consume(msg)
 		if !resp.GetFound() || resp.GetRealm() != nodeRealm || resp.GetNode() != nodeInstance || resp.GetActor() == 0 {
 			return ActorRef{}, fmt.Errorf("actor: name %q not found on node %s", name, nodeAlias)
 		}

@@ -68,7 +68,7 @@ node = "n1"
 	factories := map[string]actor.Factory{
 		"probe": func(actor.BuildContext) (actor.Definition, error) {
 			return actor.Definition{
-				Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
+				Run: runEach(func(msg *actor.Message) error {
 					if v, ok := msg.Payload.(string); ok && v == "panic" {
 						panic("boom")
 					}

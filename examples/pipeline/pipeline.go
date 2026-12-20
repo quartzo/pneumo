@@ -88,9 +88,17 @@ func newSource(bc actor.BuildContext) (actor.Definition, error) {
 		log:      slog.Default().With("actor_name", bc.ActorName, "actor_type", "source"),
 	}
 	return actor.Definition{
-		Handler: actor.HandlerFunc(func(context.Context, *actor.Message) error { return nil }),
-		Init:    s.init,
-		Stop:    s.stop,
+		Run: func(ctx context.Context, ac *actor.ActorContext) error {
+			for {
+				msg, err := ac.Next(ctx)
+				if err != nil {
+					return nil
+				}
+				ac.Consume(msg)
+			}
+		},
+		Init: s.init,
+		Stop: s.stop,
 	}, nil
 }
 
@@ -163,13 +171,22 @@ func newRouter(bc actor.BuildContext) (actor.Definition, error) {
 		return actor.Definition{}, err
 	}
 	r := &router{actorID: bc.ActorID, workers: refs}
-	return actor.Definition{Handler: actor.HandlerFunc(func(ctx context.Context, msg *actor.Message) error {
-		task, err := wire.DecodePayload[TaskEvent](msg.Payload)
-		if err != nil {
-			return nil
+	return actor.Definition{Run: func(ctx context.Context, ac *actor.ActorContext) error {
+		for {
+			msg, err := ac.Next(ctx)
+			if err != nil {
+				return nil
+			}
+			task, err := wire.DecodePayload[TaskEvent](msg.Payload)
+			if err != nil {
+				continue // not our pattern: leave saved for a later receive
+			}
+			if err := r.route(ctx, task); err != nil {
+				return err
+			}
+			ac.Consume(msg)
 		}
-		return r.route(ctx, task)
-	})}, nil
+	}}, nil
 }
 
 func (r *router) route(ctx context.Context, task TaskEvent) error {
@@ -196,13 +213,22 @@ func newWorker(bc actor.BuildContext) (actor.Definition, error) {
 		return actor.Definition{}, err
 	}
 	w := &worker{actorID: bc.ActorID, id: bc.ActorName, aggregator: refs[0]}
-	return actor.Definition{Handler: actor.HandlerFunc(func(ctx context.Context, msg *actor.Message) error {
-		task, err := wire.DecodePayload[TaskEvent](msg.Payload)
-		if err != nil {
-			return nil
+	return actor.Definition{Run: func(ctx context.Context, ac *actor.ActorContext) error {
+		for {
+			msg, err := ac.Next(ctx)
+			if err != nil {
+				return nil
+			}
+			task, err := wire.DecodePayload[TaskEvent](msg.Payload)
+			if err != nil {
+				continue
+			}
+			if err := w.handle(ctx, task); err != nil {
+				return err
+			}
+			ac.Consume(msg)
 		}
-		return w.handle(ctx, task)
-	})}, nil
+	}}, nil
 }
 
 func (w *worker) handle(ctx context.Context, msg TaskEvent) error {
@@ -261,19 +287,25 @@ func newAggregator(bc actor.BuildContext) (actor.Definition, error) {
 		tell:     bc.Tell,
 	}
 	return actor.Definition{
-		Handler: actor.HandlerFunc(func(ctx context.Context, msg *actor.Message) error {
-			kind, payload, err := decodeAggregatorPayload(msg.Payload)
-			if err != nil {
-				return nil
+		Run: func(ctx context.Context, ac *actor.ActorContext) error {
+			for {
+				msg, err := ac.Next(ctx)
+				if err != nil {
+					return nil
+				}
+				kind, payload, err := decodeAggregatorPayload(msg.Payload)
+				if err != nil {
+					continue
+				}
+				switch kind {
+				case "record":
+					a.record(payload.(TaskResult))
+				case "snapshot":
+					a.snapshot(payload.(StatsRequest))
+				}
+				ac.Consume(msg)
 			}
-			switch kind {
-			case "record":
-				a.record(payload.(TaskResult))
-			case "snapshot":
-				a.snapshot(payload.(StatsRequest))
-			}
-			return nil
-		}),
+		},
 		Init: a.init,
 		Stop: a.stop,
 	}, nil

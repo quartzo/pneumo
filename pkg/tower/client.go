@@ -64,11 +64,18 @@ func newClientNode(redisURL string, onMessage func(*actor.Message)) (*clientNode
 		ActorType: "observer",
 		NodeID:    "cli",
 		Mailbox:   mb,
-		Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
-			onMessage(msg)
-			return nil
-		}),
-		Metrics: actor.NoopMetrics{},
+		Runtime:   rt,
+		Metrics:   actor.NoopMetrics{},
+		Behavior: func(ctx context.Context, ac *actor.ActorContext) error {
+			for {
+				msg, err := ac.Next(ctx)
+				if err != nil {
+					return nil
+				}
+				onMessage(msg)
+				ac.Consume(msg)
+			}
+		},
 	}
 	loopDone := make(chan struct{})
 	go func() {
@@ -270,11 +277,12 @@ func adminCall[T any](ctx context.Context, redisURL, identity string, build func
 	reply := &wire.Address{Realm: realm, Node: nodeInstance, Actor: uint64(replyID)}
 	req := build(reply)
 	actor.Tell(rt.Target(actor.SystemControllerRef(realm)), req)
-	msg, err := replyMB.Dequeue(ctx)
+	msg, err := replyMB.Next(ctx)
 	if err != nil {
 		return zero, err
 	}
 	resp, err := wire.DecodePayload[T](msg.Payload)
+	replyMB.Consume(msg)
 	if err != nil {
 		return zero, err
 	}

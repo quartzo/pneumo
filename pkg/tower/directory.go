@@ -111,8 +111,18 @@ func newDirectoryActor(rt *actor.Runtime, cfg *Config, log *slog.Logger) *direct
 		ActorType: "directory",
 		NodeID:    rt.NodeID(),
 		Mailbox:   d.mailbox,
-		Handler:   actor.HandlerFunc(d.handle),
+		Runtime:   rt,
 		Metrics:   actor.NoopMetrics{},
+		Behavior: func(ctx context.Context, ac *actor.ActorContext) error {
+			for {
+				msg, err := ac.Next(ctx)
+				if err != nil {
+					return nil
+				}
+				d.handle(msg)
+				ac.Consume(msg)
+			}
+		},
 	}
 	go func() {
 		defer close(d.loopDone)
@@ -150,21 +160,21 @@ func (d *directoryActor) close() {
 	})
 }
 
-func (d *directoryActor) handle(_ context.Context, msg *actor.Message) error {
+func (d *directoryActor) handle(msg *actor.Message) {
 	switch msg.Payload.(type) {
 	case *directoryStartMsg:
 		d.syncAll(time.Now(), true)
-		return nil
+		return
 	case *directoryTickMsg:
 		d.syncAll(time.Now(), false)
-		return nil
+		return
 	}
 	state, err := wire.DecodePayload[*DirectoryState](msg.Payload)
 	if err != nil {
-		return nil
+		return
 	}
 	d.merge(state, time.Now())
-	return nil
+	return
 }
 
 func (d *directoryActor) merge(state *DirectoryState, now time.Time) {

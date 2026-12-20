@@ -11,17 +11,24 @@ var (
 	// its queued messages were dropped.
 	ErrClosed = errors.New("actor: mailbox closed")
 	// ErrDrained means the mailbox is not accepting new deliveries and all
-	// previously queued messages were processed.
+	// queued messages have been consumed.
 	ErrDrained = errors.New("actor: mailbox drained")
 )
 
-// Mailbox is an unbounded FIFO queue. It has no capacity and no rejection
-// policy: a delivery is appended immediately or silently dropped because the
-// mailbox is draining or closed.
+// Mailbox is an unbounded FIFO mailbox with Erlang-like selective receive
+// state. Messages are not removed until Consume is called. Calling Next again
+// without consuming the previous candidate leaves it in its original position
+// (an implicit save) and advances the current receive cursor. A consume or
+// receive timeout resets the cursor to the beginning so older saved messages
+// are reconsidered before newer ones.
 type Mailbox struct {
-	mu        sync.Mutex
-	queue     []*Message
-	head      int
+	mu sync.Mutex
+
+	queue      []*Message
+	cursor     int
+	current    *Message
+	currentIdx int
+
 	accepting bool
 	drained   bool
 	closed    bool
@@ -31,9 +38,10 @@ type Mailbox struct {
 
 func NewMailbox(_ uint64, onDepth func(delta int)) *Mailbox {
 	return &Mailbox{
-		accepting: true,
-		notify:    make(chan struct{}, 1),
-		onDepth:   onDepth,
+		accepting:  true,
+		currentIdx: -1,
+		notify:     make(chan struct{}, 1),
+		onDepth:    onDepth,
 	}
 }
 
@@ -68,58 +76,107 @@ func (m *Mailbox) depthChanged(delta int) {
 	}
 }
 
-func (m *Mailbox) Dequeue(ctx context.Context) (*Message, error) {
+// Next returns the next candidate message without removing it. If the
+// previously returned message was not consumed, it remains saved in place and
+// this call continues after it. If the mailbox has no new candidate, Next waits
+// for a delivery or until ctx is done; on timeout/cancel the receive cursor is
+// reset to the beginning while saved messages remain queued.
+func (m *Mailbox) Next(ctx context.Context) (*Message, error) {
 	for {
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
 			return nil, ErrClosed
 		}
-		if m.head < len(m.queue) {
-			msg := m.queue[m.head]
-			m.queue[m.head] = nil
-			m.head++
-			m.compactLocked()
+		// A new Next implicitly saves any unconfirmed previous candidate.
+		m.current = nil
+		m.currentIdx = -1
+		if m.cursor < len(m.queue) {
+			idx := m.cursor
+			msg := m.queue[idx]
+			m.current = msg
+			m.currentIdx = idx
+			m.cursor = idx + 1
 			m.mu.Unlock()
-			m.depthChanged(-1)
 			return msg, nil
 		}
 		if m.drained {
+			if len(m.queue) == 0 {
+				m.mu.Unlock()
+				return nil, ErrDrained
+			}
+			// No new tail messages will arrive; revisit saved messages from
+			// the beginning so the actor can finish draining.
+			m.cursor = 0
 			m.mu.Unlock()
-			return nil, ErrDrained
+			continue
 		}
 		m.mu.Unlock()
 
 		select {
 		case <-m.notify:
 		case <-ctx.Done():
+			m.mu.Lock()
+			m.cursor = 0
+			m.current = nil
+			m.currentIdx = -1
+			m.mu.Unlock()
 			return nil, ctx.Err()
 		}
 	}
 }
 
-func (m *Mailbox) compactLocked() {
-	if m.head == len(m.queue) {
-		m.queue = nil
-		m.head = 0
-		return
+// TryNext is the non-blocking "after 0" receive. It implicitly saves the
+// previous unconfirmed candidate; if no next candidate exists, it resets the
+// receive cursor to the beginning.
+func (m *Mailbox) TryNext() (*Message, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, false
 	}
-	if m.head > 1024 && m.head*2 >= len(m.queue) {
-		n := copy(m.queue, m.queue[m.head:])
-		clear(m.queue[n:])
-		m.queue = m.queue[:n]
-		m.head = 0
+	m.current = nil
+	m.currentIdx = -1
+	if m.cursor < len(m.queue) {
+		idx := m.cursor
+		msg := m.queue[idx]
+		m.current = msg
+		m.currentIdx = idx
+		m.cursor = idx + 1
+		return msg, true
 	}
+	m.cursor = 0
+	return nil, false
+}
+
+// Consume removes the current candidate from the mailbox, resetting the
+// receive cursor so older saved messages are reconsidered before newer ones.
+func (m *Mailbox) Consume(msg *Message) bool {
+	m.mu.Lock()
+	if m.closed || m.current == nil || msg == nil || msg != m.current {
+		m.mu.Unlock()
+		return false
+	}
+	idx := m.currentIdx
+	copy(m.queue[idx:], m.queue[idx+1:])
+	m.queue[len(m.queue)-1] = nil
+	m.queue = m.queue[:len(m.queue)-1]
+	m.current = nil
+	m.currentIdx = -1
+	m.cursor = 0
+	m.mu.Unlock()
+	m.depthChanged(-1)
+	return true
 }
 
 func (m *Mailbox) Depth() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.queue) - m.head
+	return len(m.queue)
 }
 
 // BeginDrain stops accepting deliveries. Messages already queued are still
-// consumed by the actor loop.
+// available to the actor loop.
 func (m *Mailbox) BeginDrain() {
 	m.mu.Lock()
 	if !m.closed && !m.drained {
@@ -137,11 +194,13 @@ func (m *Mailbox) Close() {
 		m.mu.Unlock()
 		return
 	}
-	remaining := len(m.queue) - m.head
+	remaining := len(m.queue)
 	m.closed = true
 	m.accepting = false
 	m.queue = nil
-	m.head = 0
+	m.cursor = 0
+	m.current = nil
+	m.currentIdx = -1
 	m.mu.Unlock()
 	m.depthChanged(-remaining)
 	m.wake()

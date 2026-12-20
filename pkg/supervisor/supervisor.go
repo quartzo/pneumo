@@ -198,8 +198,18 @@ func Spawn(spec *Spec, opts Options) (*Handle, error) {
 		ActorType: "supervisor",
 		NodeID:    rt.NodeID(),
 		Mailbox:   s.mailbox,
-		Handler:   actor.HandlerFunc(s.handle),
+		Runtime:   rt,
 		Metrics:   opts.Metrics,
+		Behavior: func(ctx context.Context, ac *actor.ActorContext) error {
+			for {
+				msg, err := ac.Next(ctx)
+				if err != nil {
+					return nil
+				}
+				s.handle(msg)
+				ac.Consume(msg)
+			}
+		},
 	}
 	go func() {
 		crash := loop.Run(context.Background())
@@ -245,12 +255,12 @@ func validateSpec(spec *Spec) error {
 	return nil
 }
 
-func (s *Supervisor) handle(_ context.Context, msg *actor.Message) error {
+func (s *Supervisor) handle(msg *actor.Message) {
 	switch cmd := msg.Payload.(type) {
 	case *startCmd:
 		if s.started {
 			cmd.done <- fmt.Errorf("supervisor %s already started", s.id)
-			return nil
+			return
 		}
 		err := s.boot(cmd.ctx)
 		if err != nil {
@@ -268,7 +278,6 @@ func (s *Supervisor) handle(_ context.Context, msg *actor.Message) error {
 			s.onDown(cmd)
 		}
 	}
-	return nil
 }
 
 func (s *Supervisor) boot(ctx context.Context) error {
@@ -342,8 +351,8 @@ func (s *Supervisor) startActorChild(child *childState) error {
 			actor.Tell(rt.Target(ref), payload)
 		},
 	})
-	if err == nil && def.Handler == nil {
-		err = fmt.Errorf("factory returned no handler")
+	if err == nil && def.Run == nil {
+		err = fmt.Errorf("factory returned no behavior")
 	}
 	if err == nil && def.Init != nil {
 		err = safeCall1(def.Init, actorCtx)
@@ -373,8 +382,9 @@ func (s *Supervisor) startActorChild(child *childState) error {
 		ActorType: spec.Type,
 		NodeID:    rt.NodeID(),
 		Mailbox:   mb,
-		Handler:   def.Handler,
+		Runtime:   rt,
 		Metrics:   s.opts.Metrics,
+		Behavior:  def.Run,
 	}
 	go func() {
 		crash := loop.Run(actorCtx)
@@ -383,6 +393,13 @@ func (s *Supervisor) startActorChild(child *childState) error {
 			// Runtime death notification: remove the local incarnation and
 			// let Monitor deliver DOWN to this supervisor's mailbox.
 			rt.RemoveLocal(actorID, crash.Reason)
+			return
+		}
+		select {
+		case <-actorCtx.Done():
+			return // intentional stop/drain; supervisor tears down itself
+		default:
+			rt.RemoveLocal(actorID, "exit")
 		}
 	}()
 

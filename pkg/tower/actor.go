@@ -36,8 +36,18 @@ func (t *Tower) startAPIActor() {
 		ActorType: "tower",
 		NodeID:    t.cfg.NodeID,
 		Mailbox:   mb,
-		Handler:   actor.HandlerFunc(t.handleTowerMessage),
+		Runtime:   t.rt,
 		Metrics:   t.metrics,
+		Behavior: func(ctx context.Context, ac *actor.ActorContext) error {
+			for {
+				msg, err := ac.Next(ctx)
+				if err != nil {
+					return nil
+				}
+				t.handleTowerMessage(msg)
+				ac.Consume(msg)
+			}
+		},
 	}
 	go func() {
 		defer close(t.apiDone)
@@ -57,22 +67,22 @@ func (t *Tower) stopAPIActor() {
 	})
 }
 
-func (t *Tower) handleTowerMessage(_ context.Context, msg *actor.Message) error {
+func (t *Tower) handleTowerMessage(msg *actor.Message) {
 	if ev, ok := msg.Payload.(*towerEventMsg); ok {
 		for ref := range t.watchers {
 			actor.Tell(t.rt.Target(ref), ev.event)
 		}
-		return nil
+		return
 	}
 	req, err := wire.DecodePayload[*towerapi.TowerRequest](msg.Payload)
 	if err != nil {
-		return nil
+		return
 	}
 	switch req.Op {
 	case "get_tree":
 		ref, ok := actorRefFromAddress(req.ReplyTo)
 		if !ok {
-			return nil
+			return
 		}
 		resp := t.treeResponse()
 		resp.CorrelationId = req.CorrelationId
@@ -86,7 +96,7 @@ func (t *Tower) handleTowerMessage(_ context.Context, msg *actor.Message) error 
 			delete(t.watchers, ref)
 		}
 	}
-	return nil
+	return
 }
 
 // enqueueTowerEvent delivers a lifecycle event to the Tower actor mailbox.

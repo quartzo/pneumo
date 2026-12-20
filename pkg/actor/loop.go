@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
-	"time"
 )
 
-// Crash describes a recovered panic that ended an actor loop.
+// Crash describes a recovered panic or abnormal behavior exit that ended an
+// actor loop.
 type Crash struct {
 	ActorID   ActorID
 	ActorType string
@@ -20,50 +20,55 @@ func (c *Crash) Error() string {
 	return fmt.Sprintf("actor %d crashed: %v", c.ActorID, c.Err)
 }
 
-// Loop is the single goroutine that owns an actor incarnation. It consumes its
-// mailbox sequentially. A panic inside the handler is recovered here and
-// returned as a Crash; the Tower, not the loop, decides how to restart.
+// Loop is the single goroutine that owns one actor incarnation. It runs the
+// actor behavior loop and returns a Crash for panics/errors; the Tower, not the
+// loop, decides how to restart.
 type Loop struct {
 	ActorID   ActorID
 	ActorType string
 	NodeID    string
 	Mailbox   *Mailbox
-	Handler   Handler
+	Runtime   *Runtime
+	Self      ActorRef
+	Behavior  func(ctx context.Context, ac *ActorContext) error
 	Metrics   Metrics
 }
 
-func (l *Loop) Run(ctx context.Context) *Crash {
+func (l *Loop) Run(ctx context.Context) (crash *Crash) {
 	metrics := l.Metrics
 	if metrics == nil {
 		metrics = NoopMetrics{}
 	}
-	for {
-		msg, err := l.Mailbox.Dequeue(ctx)
-		if err != nil {
-			return nil
+	ac := &ActorContext{
+		rt:        l.Runtime,
+		mailbox:   l.Mailbox,
+		metrics:   metrics,
+		nodeID:    l.NodeID,
+		actorType: l.ActorType,
+	}
+	switch {
+	case l.Runtime != nil:
+		ac.self = l.Runtime.LocalRef(l.ActorID)
+	case !l.Self.IsZero():
+		ac.self = l.Self
+	}
+	if l.Behavior == nil {
+		return &Crash{ActorID: l.ActorID, ActorType: l.ActorType, Reason: "no_run", Err: fmt.Errorf("actor: behavior Run is nil")}
+	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			crash = &Crash{Reason: "panic", Err: fmt.Errorf("%v", rec), Stack: debug.Stack()}
 		}
-		start := time.Now()
-		crash := l.process(ctx, msg)
-		metrics.MessageProcessed(l.NodeID, l.ActorType, time.Since(start))
 		if crash != nil {
 			crash.ActorID = l.ActorID
 			crash.ActorType = l.ActorType
 			if crash.Reason == "" {
 				crash.Reason = "panic"
 			}
-			return crash
-		}
-	}
-}
-
-func (l *Loop) process(ctx context.Context, msg *Message) (crash *Crash) {
-	defer func() {
-		if rec := recover(); rec != nil {
-			crash = &Crash{Reason: "panic", Err: fmt.Errorf("%v", rec), Stack: debug.Stack()}
 		}
 	}()
-
-	// A handler error is an application result, not a crash.
-	_ = l.Handler.Handle(ctx, msg)
+	if err := l.Behavior(ctx, ac); err != nil && ctx.Err() == nil {
+		return &Crash{Reason: "error", Err: err}
+	}
 	return nil
 }

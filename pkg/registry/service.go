@@ -69,8 +69,18 @@ func NewService(rt *actor.Runtime) *Service {
 		ActorType: "registry",
 		NodeID:    rt.NodeID(),
 		Mailbox:   s.mailbox,
-		Handler:   actor.HandlerFunc(s.handle),
+		Runtime:   rt,
 		Metrics:   actor.NoopMetrics{},
+		Behavior: func(ctx context.Context, ac *actor.ActorContext) error {
+			for {
+				msg, err := ac.Next(ctx)
+				if err != nil {
+					return nil
+				}
+				s.handle(msg)
+				ac.Consume(msg)
+			}
+		},
 	}
 	go func() {
 		defer close(s.loopDone)
@@ -87,7 +97,7 @@ func (s *Service) Close() {
 	})
 }
 
-func (s *Service) handle(_ context.Context, msg *actor.Message) error {
+func (s *Service) handle(msg *actor.Message) {
 	switch payload := msg.Payload.(type) {
 	case *bindCmd:
 		s.bind(payload)
@@ -98,7 +108,7 @@ func (s *Service) handle(_ context.Context, msg *actor.Message) error {
 	default:
 		req, err := wire.DecodePayload[*registryapi.LookupNameRequest](msg.Payload)
 		if err != nil || req.ReplyTo == nil || req.ReplyTo.Actor == 0 {
-			return nil
+			return
 		}
 		ref, ok := s.Resolve(req.Name)
 		resp := &registryapi.LookupNameResponse{Found: ok}
@@ -114,7 +124,7 @@ func (s *Service) handle(_ context.Context, msg *actor.Message) error {
 		}
 		actor.Tell(s.rt.Target(reply), resp)
 	}
-	return nil
+	return
 }
 
 func (s *Service) bind(cmd *bindCmd) {

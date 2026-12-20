@@ -38,9 +38,10 @@ func askCompleted(t *testing.T, rt *actor.Runtime, target actor.Target, want uin
 			ReplyTo: &wire.Address{Realm: rt.Realm(), Node: rt.NodeInstance(), Actor: uint64(replyID)},
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		msg, err := replyMB.Dequeue(ctx)
+		msg, err := replyMB.Next(ctx)
 		cancel()
 		if err == nil {
+			replyMB.Consume(msg)
 			snap, err := wire.DecodePayload[StatsSnapshot](msg.Payload)
 			if err != nil {
 				lastErr = fmt.Errorf("unexpected stats reply %T: %w", msg.Payload, err)
