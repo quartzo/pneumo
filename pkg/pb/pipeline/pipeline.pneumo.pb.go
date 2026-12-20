@@ -34,12 +34,19 @@ func (s *RouterServer) Handle(ctx context.Context, msg *actor.Message) (proto.Me
 }
 
 // RouterRef is the typed client for a Router actor. Its Target is either a fixed ActorRef or a well-known name resolved by the registry.
-type RouterRef struct{ target actor.Target }
+type RouterRef struct {
+	sender actor.ActorID
+	target actor.Target
+}
 
 func NewRouterRef(target actor.Target) *RouterRef { return &RouterRef{target: target} }
 
+func (r *RouterRef) WithSender(sender actor.ActorID) *RouterRef {
+	return &RouterRef{sender: sender, target: r.target}
+}
+
 func (r *RouterRef) TellRoute(msg *TaskEvent) {
-	actor.Tell(r.target, msg)
+	actor.TellFrom(r.sender, r.target, msg)
 }
 
 // WorkerHandler is implemented by the actor type behind the Worker contract.
@@ -66,12 +73,19 @@ func (s *WorkerServer) Handle(ctx context.Context, msg *actor.Message) (proto.Me
 }
 
 // WorkerRef is the typed client for a Worker actor. Its Target is either a fixed ActorRef or a well-known name resolved by the registry.
-type WorkerRef struct{ target actor.Target }
+type WorkerRef struct {
+	sender actor.ActorID
+	target actor.Target
+}
 
 func NewWorkerRef(target actor.Target) *WorkerRef { return &WorkerRef{target: target} }
 
+func (r *WorkerRef) WithSender(sender actor.ActorID) *WorkerRef {
+	return &WorkerRef{sender: sender, target: r.target}
+}
+
 func (r *WorkerRef) TellHandle(msg *TaskEvent) {
-	actor.Tell(r.target, msg)
+	actor.TellFrom(r.sender, r.target, msg)
 }
 
 // AggregatorHandler is implemented by the actor type behind the Aggregator contract.
@@ -107,16 +121,23 @@ func (s *AggregatorServer) Handle(ctx context.Context, msg *actor.Message) (prot
 }
 
 // AggregatorRef is the typed client for a Aggregator actor. Its Target is either a fixed ActorRef or a well-known name resolved by the registry.
-type AggregatorRef struct{ target actor.Target }
+type AggregatorRef struct {
+	sender actor.ActorID
+	target actor.Target
+}
 
 func NewAggregatorRef(target actor.Target) *AggregatorRef { return &AggregatorRef{target: target} }
 
+func (r *AggregatorRef) WithSender(sender actor.ActorID) *AggregatorRef {
+	return &AggregatorRef{sender: sender, target: r.target}
+}
+
 func (r *AggregatorRef) TellRecord(msg *TaskResult) {
-	actor.Tell(r.target, msg)
+	actor.TellFrom(r.sender, r.target, msg)
 }
 
 func (r *AggregatorRef) TellSnapshot(msg *StatsRequest) {
-	actor.Tell(r.target, msg)
+	actor.TellFrom(r.sender, r.target, msg)
 }
 
 func (r *AggregatorRef) AskSnapshot(ctx context.Context, msg *StatsRequest) (*StatsSnapshot, error) {

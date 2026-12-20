@@ -55,8 +55,8 @@ type SourceParams struct {
 }
 
 type source struct {
-	id       string
-	router   *pipelinepb.RouterRef
+	actorID  actor.ActorID
+	router   actor.Target
 	params   SourceParams
 	interval time.Duration
 	log      *slog.Logger
@@ -82,8 +82,8 @@ func newSource(bc actor.BuildContext) (actor.Definition, error) {
 		}
 	}
 	s := &source{
-		id:       bc.ActorName,
-		router:   pipelinepb.NewRouterRef(refs[0]),
+		actorID:  bc.ActorID,
+		router:   refs[0],
 		params:   p,
 		interval: interval,
 		log:      slog.Default().With("actor_name", bc.ActorName, "actor_type", "source"),
@@ -122,7 +122,11 @@ func (s *source) run(ctx context.Context) {
 			}
 		}
 		shouldPanic := s.params.PanicEvery > 0 && i > 0 && i%s.params.PanicEvery == 0
-		s.router.TellRoute(&pipelinepb.TaskEvent{
+		target, ok := actor.ResolveTarget(ctx, s.router)
+		if !ok {
+			continue
+		}
+		pipelinepb.NewRouterRef(target).WithSender(s.actorID).TellRoute(&pipelinepb.TaskEvent{
 			Id:          fmt.Sprintf("task-%06d", i),
 			Payload:     []byte("pipeline-payload"),
 			ShouldPanic: shouldPanic,
@@ -149,7 +153,8 @@ func (s *source) stop(ctx context.Context) error {
 // ---- Router ----------------------------------------------------------------
 
 type router struct {
-	workers []*pipelinepb.WorkerRef
+	actorID actor.ActorID
+	workers []actor.Target
 	next    atomic.Uint64
 }
 
@@ -158,24 +163,25 @@ func newRouter(bc actor.BuildContext) (actor.Definition, error) {
 	if err != nil {
 		return actor.Definition{}, err
 	}
-	r := &router{workers: make([]*pipelinepb.WorkerRef, len(refs))}
-	for i, ref := range refs {
-		r.workers[i] = pipelinepb.NewWorkerRef(ref)
-	}
-	return actor.Definition{Handler: pipelinepb.NewRouterServer(r)}, nil
+	return actor.Definition{Handler: pipelinepb.NewRouterServer(&router{actorID: bc.ActorID, workers: refs})}, nil
 }
 
-func (r *router) Route(_ context.Context, msg *pipelinepb.TaskEvent) error {
+func (r *router) Route(ctx context.Context, msg *pipelinepb.TaskEvent) error {
 	i := r.next.Add(1) - 1
-	r.workers[i%uint64(len(r.workers))].TellHandle(msg)
+	target, ok := actor.ResolveTarget(ctx, r.workers[i%uint64(len(r.workers))])
+	if !ok {
+		return nil
+	}
+	pipelinepb.NewWorkerRef(target).WithSender(r.actorID).TellHandle(msg)
 	return nil
 }
 
 // ---- Worker ----------------------------------------------------------------
 
 type worker struct {
+	actorID    actor.ActorID
 	id         string
-	aggregator *pipelinepb.AggregatorRef
+	aggregator actor.Target
 }
 
 func newWorker(bc actor.BuildContext) (actor.Definition, error) {
@@ -183,15 +189,18 @@ func newWorker(bc actor.BuildContext) (actor.Definition, error) {
 	if err != nil {
 		return actor.Definition{}, err
 	}
-	w := &worker{id: bc.ActorName, aggregator: pipelinepb.NewAggregatorRef(refs[0])}
-	return actor.Definition{Handler: pipelinepb.NewWorkerServer(w)}, nil
+	return actor.Definition{Handler: pipelinepb.NewWorkerServer(&worker{actorID: bc.ActorID, id: bc.ActorName, aggregator: refs[0]})}, nil
 }
 
-func (w *worker) Handle(_ context.Context, msg *pipelinepb.TaskEvent) error {
+func (w *worker) Handle(ctx context.Context, msg *pipelinepb.TaskEvent) error {
 	if msg.ShouldPanic {
 		panic("injected failure")
 	}
-	w.aggregator.TellRecord(&pipelinepb.TaskResult{
+	target, ok := actor.ResolveTarget(ctx, w.aggregator)
+	if !ok {
+		return nil
+	}
+	pipelinepb.NewAggregatorRef(target).WithSender(w.actorID).TellRecord(&pipelinepb.TaskResult{
 		Id:       msg.Id,
 		WorkerId: w.id,
 		Status:   "ok",

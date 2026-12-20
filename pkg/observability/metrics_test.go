@@ -32,7 +32,7 @@ func TestMetricsUseLowCardinalityLabels(t *testing.T) {
 	m.MailboxDepthChanged("node-a", "worker", -1)
 	m.MessageProcessed("node-a", "worker", "pneumo.pipeline.v1.TaskEvent", 10*time.Millisecond)
 	m.ActorRestarted("node-a", "worker", "panic")
-	m.TransportSent("node-a", "quic")
+	m.TransportSent("node-a", "redis")
 
 	mfs, err := m.Registry().Gather()
 	if err != nil {
@@ -97,12 +97,12 @@ func TestMetricsUseLowCardinalityLabels(t *testing.T) {
 	foundQuic := false
 	for _, metric := range sent {
 		labels := labelsOf(metric)
-		if labels["mode"] == "quic" {
+		if labels["mode"] == "redis" {
 			foundQuic = metric.GetCounter().GetValue() == 1
 		}
 	}
 	if !foundQuic {
-		t.Fatalf("quic transport counter missing or wrong: %v", sent)
+		t.Fatalf("redis transport counter missing or wrong: %v", sent)
 	}
 }
 
@@ -111,7 +111,7 @@ func TestEventBusNeverBlocksOnSlowSubscriber(t *testing.T) {
 	id, ch := bus.Subscribe(1)
 	for i := 0; i < 5; i++ {
 		bus.Publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_TransportMode{
-			TransportMode: &towerpb.TransportMode{NodeId: "n", Mode: "quic"},
+			TransportMode: &towerpb.TransportMode{NodeId: "n", Mode: "redis"},
 		}})
 	}
 	if _, ok := <-ch; !ok {

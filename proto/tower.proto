@@ -4,15 +4,15 @@ package pneumo.tower.v1;
 
 option go_package = "pneumo/pkg/pb/tower;towerpb";
 
-// There is no RPC service here. These are ordinary actor messages:
-// GetTreeRequest carries the requester's ActorAddress as reply_to; the Tower
-// actor replies with GetTreeResponse via Tell. WatchEventsRequest carries the
-// observer's ActorAddress; TowerEvents are later delivered to it via Tell.
+// Ordinary actor messages: GetTreeRequest carries the requester's ActorAddress
+// as reply_to, and the Tower actor replies with GetTreeResponse via Tell.
+// WatchEventsRequest carries the observer ActorAddress; TowerEvents are sent
+// to it via Tell.
 
 message ActorAddress {
-  string node_id = 1;
-  uint64 epoch = 2;
-  uint64 actor_id = 3;
+  uint64 realm = 1;
+  uint64 node = 2;
+  uint64 actor = 3;
 }
 
 message GetTreeRequest {
@@ -22,7 +22,7 @@ message GetTreeRequest {
 
 message GetTreeResponse {
   string correlation_id = 1;
-  string node_id = 2;
+  string node_id = 2; // operator-facing node alias
   repeated ActorNode actors = 3;
 }
 
@@ -35,16 +35,17 @@ message UnwatchEventsRequest {
 }
 
 message ActorNode {
-  uint64 actor_id = 1;     // runtime identity, numeric and never reused in this boot
-  string actor_name = 2;   // well-known name from configuration
-  string actor_type = 3;
-  string node_id = 4;
-  uint64 epoch = 5;        // node incarnation
-  string state = 6;
-  uint64 mailbox_depth = 7;
-  uint64 restarts = 8;
-  string supervisor_id = 9;
-  string application_id = 10;
+  string application_id = 1;
+  uint64 actor_id = 2;
+  string actor_name = 3;
+  string actor_type = 4;
+  string node_id = 5;          // operator-facing node alias
+  uint64 node_instance_id = 6; // numeric runtime instance
+  string state = 7;
+  uint64 mailbox_depth = 8;
+  uint64 restarts = 9;
+  string supervisor_id = 10;
+  uint64 realm_id = 11;
 }
 
 message TowerEvent {
@@ -56,22 +57,24 @@ message TowerEvent {
 }
 
 message ActorStarted {
-  string application_id = 6;
-  uint64 actor_id = 1;
-  string actor_name = 2;
-  string actor_type = 3;
-  string node_id = 4;
-  uint64 epoch = 5;
+  string application_id = 1;
+  uint64 actor_id = 2;
+  string actor_name = 3;
+  string actor_type = 4;
+  string node_id = 5;
+  uint64 node_instance_id = 6;
+  uint64 realm_id = 7;
 }
 
 message ActorDownEvent {
-  string application_id = 7;
-  uint64 actor_id = 1;
-  string actor_name = 2;
-  string actor_type = 3;
-  string node_id = 4;
-  uint64 epoch = 5;
-  string reason = 6;
+  string application_id = 1;
+  uint64 actor_id = 2;
+  string actor_name = 3;
+  string actor_type = 4;
+  string node_id = 5;
+  uint64 node_instance_id = 6;
+  string reason = 7;
+  uint64 realm_id = 8;
 }
 
 message TransportMode {

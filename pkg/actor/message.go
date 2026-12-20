@@ -20,21 +20,34 @@ func (e errorString) Error() string { return string(e) }
 // monotonically by the owning node and is never a well-known name.
 type ActorID uint64
 
-// ActorRef is the immutable address of one incarnation: node, node
-// incarnation (Epoch) and numeric mailbox ID. A restarted actor gets a new
-// ActorID; stale references simply stop resolving.
+const (
+	// SystemRegistryActorID is the reserved ActorID of the node-local registry
+	// system actor. Remote nodes ask the owner node's registry to resolve names.
+	SystemRegistryActorID ActorID = 1
+	// SystemReplyActorID is the reserved ActorID that receives Ask replies for
+	// a node. Replies are matched by correlation ID.
+	SystemReplyActorID ActorID = 2
+	// SystemDirectoryActorID is the reserved ActorID, in the realm system
+	// namespace (node instance 0), of the discovery directory actor.
+	SystemDirectoryActorID ActorID = 3
+)
+
+// ActorRef is the immutable numeric mailbox identity:
+// (Redis/Tower realm, node instance, actor incarnation).
 type ActorRef struct {
-	NodeID  string
-	Epoch   uint64
+	Realm   uint64
+	Node    uint64
 	ActorID ActorID
 }
 
+func (r ActorRef) IsZero() bool { return r.Realm == 0 && r.Node == 0 && r.ActorID == 0 }
+
 func (r ActorRef) String() string {
-	return fmt.Sprintf("%s/%d/%d", r.NodeID, r.Epoch, r.ActorID)
+	return fmt.Sprintf("%016x/%016x/%d", r.Realm, r.Node, r.ActorID)
 }
 
-// Target is what typed clients send to: either a fixed ActorRef or a
-// well-known name resolved through the registry service at send time.
+// Target is what typed clients send to: a fixed ActorRef, a local well-known
+// name, or a node-qualified remote name resolved on demand.
 type Target interface {
 	Resolve() (ActorRef, bool)
 	runtime() *Runtime
@@ -56,6 +69,21 @@ type nameTarget struct {
 func (n nameTarget) Resolve() (ActorRef, bool) { return n.rt.ResolveName(n.name) }
 func (n nameTarget) runtime() *Runtime         { return n.rt }
 
+// remoteNameTarget is a node-qualified name. It has no synchronous resolution
+// and no cache: ResolveTarget asks the owner node's registry on demand.
+type remoteNameTarget struct {
+	rt        *Runtime
+	nodeAlias string
+	name      string
+}
+
+func (n remoteNameTarget) Resolve() (ActorRef, bool) { return ActorRef{}, false }
+func (n remoteNameTarget) runtime() *Runtime         { return n.rt }
+func (n remoteNameTarget) resolveContext(ctx context.Context) (ActorRef, bool) {
+	ref, err := n.rt.lookupRemoteName(ctx, n.nodeAlias, n.name)
+	return ref, err == nil
+}
+
 // State is the lifecycle state published in snapshots and registrations.
 type State string
 
@@ -66,28 +94,15 @@ const (
 	StateCrashed  State = "crashed"
 )
 
-func parseState(s string) (State, bool) {
-	switch State(s) {
-	case StateStarting, StateRunning, StateDraining, StateCrashed:
-		return State(s), true
-	default:
-		return "", false
-	}
-}
-
 // Message is a decoded delivery. For user actors Payload is a protobuf
-// message; system actors such as the name registry may use internal values.
+// message; system actors such as the registry may use internal values.
 type Message struct {
-	TargetActorID ActorID
-	TargetEpoch   uint64
+	Target        ActorRef
 	Type          string
 	Payload       any
-	SenderID      ActorID
+	Sender        ActorRef
 	CorrelationID string
-	ReplyTo       ActorID
-	// ReplyNode is the node that registered the pending Ask. It is derived
-	// from the session the request arrived on, not from the envelope.
-	ReplyNode string
+	ReplyTo       ActorRef
 }
 
 // Handler processes one delivery. Returning a response only has an effect when
@@ -123,7 +138,7 @@ func (NoopMetrics) TransportSent(string, string)                           {}
 type senderKey struct{}
 
 // WithSender attaches the sender actor ID to a handler context. Generated Ask
-// clients use it to populate sender_actor_id.
+// clients use it to populate the sender address.
 func WithSender(ctx context.Context, sender ActorID) context.Context {
 	return context.WithValue(ctx, senderKey{}, sender)
 }
@@ -133,11 +148,8 @@ func SenderFromContext(ctx context.Context) ActorID {
 	return s
 }
 
-// BuildContext is passed to actor factories. Params is the actor's TOML
-// params table, left undecoded so the core does not know actor-specific
-// configuration. Deps contains name targets for every instance of each
-// declaration named in depends_on; resolving them at send time follows a
-// restart to the new ActorID.
+// BuildContext is passed to actor factories. Deps contains targets for every
+// instance of each declaration named in depends_on.
 type BuildContext struct {
 	ActorID   ActorID
 	ActorName string
@@ -157,15 +169,12 @@ type Definition struct {
 
 type Factory func(BuildContext) (Definition, error)
 
-// NameRegistry is the special system actor/service that maps well-known names
-// to the current ActorRef. Bind/Unbind calls are local or replicated state
-// updates; Resolve reads a consistent snapshot without a message round trip.
+// NameRegistry is the node-local registry system actor. It maps well-known
+// names of actors on this node to their current ActorRef. There is no
+// replicated registry and no remote cache.
 type NameRegistry interface {
 	Resolve(name string) (ActorRef, bool)
 	Changed() <-chan struct{}
 	BindLocal(name string, ref ActorRef, actorType string)
 	UnbindLocal(name string, ref ActorRef)
-	BindRemote(name string, ref ActorRef, actorType string)
-	UnbindRemote(name string, ref ActorRef)
-	ClearNode(nodeID string)
 }

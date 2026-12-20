@@ -3,10 +3,10 @@ package tower
 import (
 	"context"
 	"fmt"
-	"net"
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -17,21 +17,16 @@ import (
 	"pneumo/pkg/transport"
 )
 
-func reserveUDPAddr(t *testing.T) string {
+func startMiniredis(t *testing.T) string {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve UDP: %v", err)
-	}
-	addr := pc.LocalAddr().String()
-	_ = pc.Close()
-	return addr
+	mr := miniredis.RunT(t)
+	return "redis://" + mr.Addr()
 }
 
-func TestTowerActorOverNormalActorTransport(t *testing.T) {
-	addr := reserveUDPAddr(t)
+func TestTowerActorOverRedisTransport(t *testing.T) {
+	redisURL := startMiniredis(t)
 	cfg, err := ParseConfig(fmt.Sprintf(`node_id = "n1"
-listen_addr = %q
+redis_url = %q
 metrics_addr = "127.0.0.1:0"
 drain_timeout = "1s"
 
@@ -46,18 +41,32 @@ id = "a"
 type = "probe"
 supervisor = "sup"
 node = "n1"
-`, addr))
+`, redisURL))
 	if err != nil {
 		t.Fatalf("ParseConfig: %v", err)
 	}
-
-	tr, err := transport.NewQUIC(transport.QUICConfig{NodeID: "n1", ListenAddr: addr})
+	realm, err := transport.DefaultRedisRealm(redisURL)
 	if err != nil {
-		t.Fatalf("NewQUIC: %v", err)
+		t.Fatalf("RedisRealm: %v", err)
 	}
-	rt := actor.NewRuntime("n1", tr, actor.NoopMetrics{})
-	nameRegistry := registry.NewService()
+	const nodeInstance = uint64(1042)
+	tr, err := transport.NewRedis(transport.RedisConfig{
+		URL: redisURL, Realm: realm, NodeInstance: nodeInstance, NodeAlias: "n1", Logger: quietLogger(),
+	})
+	if err != nil {
+		t.Fatalf("NewRedis: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := tr.Start(ctx); err != nil {
+		t.Fatalf("transport Start: %v", err)
+	}
+	defer tr.Close()
+
+	rt := actor.NewRuntime(realm, nodeInstance, "n1", tr, actor.NoopMetrics{})
+	nameRegistry := registry.NewService(rt)
 	rt.SetNameRegistry(nameRegistry)
+	defer nameRegistry.Close()
 	factories := map[string]actor.Factory{
 		"probe": func(actor.BuildContext) (actor.Definition, error) {
 			return actor.Definition{
@@ -80,13 +89,6 @@ node = "n1"
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := tr.Start(ctx); err != nil {
-		t.Fatalf("transport Start: %v", err)
-	}
-	defer tr.Close()
-	defer nameRegistry.Close()
 	if err := tw.Boot(ctx); err != nil {
 		t.Fatalf("Boot: %v", err)
 	}
@@ -96,9 +98,9 @@ node = "n1"
 		return ok && a.State == "running"
 	})
 
-	// The CLI is just a temporary actor node. It discovers the Tower actor
-	// through the normal name registry; there is no dedicated control port.
-	tree, err := GetTree(ctx, addr)
+	// The CLI is a temporary actor node in the same Redis realm. It resolves
+	// the node alias and the Tower actor through the normal registry service.
+	tree, err := GetTree(ctx, redisURL, "n1")
 	if err != nil {
 		t.Fatalf("GetTree: %v", err)
 	}
@@ -107,19 +109,16 @@ node = "n1"
 	}
 	a := tree.GetActors()[0]
 	if tree.GetNodeId() != "n1" || a.GetActorName() != "a" || a.GetApplicationId() != "sup" ||
-		a.GetActorType() != "probe" || a.GetSupervisorId() != "sup" || a.GetActorId() == 0 {
+		a.GetActorType() != "probe" || a.GetSupervisorId() != "sup" || a.GetActorId() == 0 ||
+		a.GetNodeInstanceId() != nodeInstance || a.GetRealmId() != realm {
 		t.Fatalf("unexpected tree node: %+v", tree)
 	}
 
-	// WatchEventsRequest is a normal message to the Tower actor mailbox; each
-	// TowerEvent is then delivered with Tell to the observer's mailbox. Publish
-	// a probe until the watcher is registered, then verify real supervision
-	// events arrive.
 	subCtx, stopSub := context.WithCancel(context.Background())
 	events := make(chan *towerpb.TowerEvent, 256)
 	subDone := make(chan error, 1)
 	go func() {
-		subDone <- WatchEvents(subCtx, addr, func(ev *towerpb.TowerEvent) error {
+		subDone <- WatchEvents(subCtx, redisURL, "n1", func(ev *towerpb.TowerEvent) error {
 			events <- ev
 			return nil
 		})

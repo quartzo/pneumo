@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"pneumo/pkg/transport"
 )
 
 // Duration decodes TOML strings such as "5s" into time.Duration.
@@ -21,15 +23,9 @@ func (d *Duration) UnmarshalText(text []byte) error {
 	return nil
 }
 
-type TLSConfig struct {
-	CertFile string `toml:"cert_file"`
-	KeyFile  string `toml:"key_file"`
-	CAFile   string `toml:"ca_file"`
-}
-
 type PeerConfig struct {
-	NodeID string `toml:"node_id"`
-	Addr   string `toml:"addr"`
+	NodeID   string `toml:"node_id"`
+	RedisURL string `toml:"redis_url"`
 }
 
 type SupervisorConfig struct {
@@ -74,15 +70,16 @@ func (a ActorConfig) InstanceIDs() []string {
 }
 
 type Config struct {
-	NodeID       string             `toml:"node_id"`
-	ListenAddr   string             `toml:"listen_addr"`
-	MetricsAddr  string             `toml:"metrics_addr"`
-	Peers        []PeerConfig       `toml:"peers"`
-	TLS          TLSConfig          `toml:"tls"`
-	Supervisors  []SupervisorConfig `toml:"supervisor"`
-	Actors       []ActorConfig      `toml:"actor"`
-	DrainTimeout Duration           `toml:"drain_timeout"`
-	BootTimeout  Duration           `toml:"boot_timeout"`
+	NodeID         string             `toml:"node_id"`
+	RedisURL       string             `toml:"redis_url"`
+	RedisIdentity  string             `toml:"redis_identity"`
+	MetricsAddr    string             `toml:"metrics_addr"`
+	Peers          []PeerConfig       `toml:"peers"`
+	DiscoverySeeds []string           `toml:"discovery_seeds"`
+	Supervisors    []SupervisorConfig `toml:"supervisor"`
+	Actors         []ActorConfig      `toml:"actor"`
+	DrainTimeout   Duration           `toml:"drain_timeout"`
+	BootTimeout    Duration           `toml:"boot_timeout"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -106,8 +103,13 @@ func ParseConfig(data string) (*Config, error) {
 }
 
 func (c *Config) applyDefaults() {
-	if c.ListenAddr == "" {
-		c.ListenAddr = DefaultListenAddr
+	if c.RedisURL == "" {
+		c.RedisURL = transport.DefaultRedisURL
+	}
+	if c.RedisIdentity == "" {
+		if identity, err := transport.DefaultRedisIdentity(c.RedisURL); err == nil {
+			c.RedisIdentity = identity
+		}
 	}
 	for i := range c.Actors {
 		if c.Actors[i].Instances == 0 {
@@ -133,10 +135,6 @@ func (c *Config) applyDefaults() {
 	}
 }
 
-// DefaultListenAddr is the node actor-transport listener used when listen_addr
-// is omitted. One host runtime uses this loopback port by default.
-const DefaultListenAddr = "127.0.0.1:9000"
-
 const (
 	StrategyOneForOne  = "one_for_one"
 	StrategyRestForOne = "rest_for_one"
@@ -147,28 +145,38 @@ func (c *Config) validate() error {
 	if c.NodeID == "" {
 		return fmt.Errorf("tower: node_id is required")
 	}
-	if c.ListenAddr == "" {
-		return fmt.Errorf("tower: listen_addr is required")
+	if _, _, err := transport.RedisIdentity(c.RedisURL); err != nil {
+		return fmt.Errorf("tower: %w", err)
+	}
+	if _, err := transport.RedisRealmFromIdentity(c.RedisIdentity); err != nil {
+		return fmt.Errorf("tower: redis_identity: %w", err)
+	}
+	peerAliases := make(map[string]bool, len(c.Peers))
+	for _, peer := range c.Peers {
+		if peer.NodeID == "" || peer.RedisURL == "" {
+			return fmt.Errorf("tower: peer requires node_id and redis_url")
+		}
+		if peer.NodeID == c.NodeID {
+			return fmt.Errorf("tower: peer %q is this node", peer.NodeID)
+		}
+		if peerAliases[peer.NodeID] {
+			return fmt.Errorf("tower: duplicate peer %q", peer.NodeID)
+		}
+		if _, _, err := transport.RedisIdentity(peer.RedisURL); err != nil {
+			return fmt.Errorf("tower: peer %q: %w", peer.NodeID, err)
+		}
+		peerAliases[peer.NodeID] = true
+	}
+	for _, seed := range c.DiscoverySeeds {
+		if _, _, err := transport.RedisIdentity(seed); err != nil {
+			return fmt.Errorf("tower: discovery seed %q: %w", seed, err)
+		}
 	}
 	if c.MetricsAddr == "" {
 		return fmt.Errorf("tower: metrics_addr is required")
 	}
 	if c.DrainTimeout.Duration < 0 || c.BootTimeout.Duration < 0 {
 		return fmt.Errorf("tower: timeouts must not be negative")
-	}
-
-	peers := make(map[string]bool, len(c.Peers))
-	for _, p := range c.Peers {
-		if p.NodeID == "" || p.Addr == "" {
-			return fmt.Errorf("tower: peer requires node_id and addr")
-		}
-		if p.NodeID == c.NodeID {
-			return fmt.Errorf("tower: peer %q is this node", p.NodeID)
-		}
-		if peers[p.NodeID] {
-			return fmt.Errorf("tower: duplicate peer %q", p.NodeID)
-		}
-		peers[p.NodeID] = true
 	}
 
 	supervisors := make(map[string]SupervisorConfig, len(c.Supervisors))
@@ -203,8 +211,8 @@ func (c *Config) validate() error {
 		if _, dup := decls[a.ID]; dup {
 			return fmt.Errorf("tower: duplicate actor declaration %q", a.ID)
 		}
-		if a.ID == towerActorName {
-			return fmt.Errorf("tower: actor name %q is reserved for the Tower system actor", a.ID)
+		if a.ID == towerActorName || a.ID == "__directory" {
+			return fmt.Errorf("tower: actor name %q is reserved for a system actor", a.ID)
 		}
 		decls[a.ID] = a
 		for _, id := range a.InstanceIDs() {
@@ -224,8 +232,6 @@ func (c *Config) validate() error {
 			if _, ok := supervisors[a.Supervisor]; !ok {
 				return fmt.Errorf("tower: actor %q references unknown supervisor %q", a.ID, a.Supervisor)
 			}
-		} else if !peers[a.Node] {
-			return fmt.Errorf("tower: actor %q targets node %q which is not a configured peer", a.ID, a.Node)
 		}
 		for _, dep := range a.DependsOn {
 			if _, ok := decls[dep]; !ok {
@@ -430,11 +436,11 @@ func checkCycles(actors []ActorConfig) error {
 	return nil
 }
 
-// PeerMap returns node ID to QUIC address.
-func (c *Config) PeerMap() map[string]string {
+// PeerURLs returns node alias -> remote Redis URL.
+func (c *Config) PeerURLs() map[string]string {
 	out := make(map[string]string, len(c.Peers))
-	for _, p := range c.Peers {
-		out[p.NodeID] = p.Addr
+	for _, peer := range c.Peers {
+		out[peer.NodeID] = peer.RedisURL
 	}
 	return out
 }

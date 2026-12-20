@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"testing"
 	"time"
+
+	"github.com/alicebob/miniredis/v2"
 
 	"pneumo/pkg/actor"
 	"pneumo/pkg/observability"
@@ -49,8 +50,8 @@ func TestPipelineMonolithConfigRunsSameActorsAndRestartsWorkers(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfig: %v", err)
 	}
-	rt := actor.NewRuntime(cfg.NodeID, nil, actor.NoopMetrics{})
-	nameRegistry := registry.NewService()
+	rt := actor.NewRuntime(1, 1042, cfg.NodeID, nil, actor.NoopMetrics{})
+	nameRegistry := registry.NewService(rt)
 	defer nameRegistry.Close()
 	rt.SetNameRegistry(nameRegistry)
 	tw, err := tower.New(tower.Options{
@@ -86,27 +87,16 @@ func TestPipelineMonolithConfigRunsSameActorsAndRestartsWorkers(t *testing.T) {
 	}
 }
 
-func reserveUDP(t *testing.T) string {
-	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve UDP: %v", err)
-	}
-	addr := pc.LocalAddr().String()
-	_ = pc.Close()
-	return addr
-}
-
-func nodeAConfig(addrA, addrB string) string {
+func nodeAConfig(redisURL, peerURL string) string {
 	return fmt.Sprintf(`node_id = "node-a"
-listen_addr = %q
+redis_url = %q
 metrics_addr = "127.0.0.1:0"
 drain_timeout = "2s"
 boot_timeout = "8s"
 
 [[peers]]
 node_id = "node-b"
-addr = %q
+redis_url = %q
 
 [[supervisor]]
 id = "root"
@@ -162,19 +152,19 @@ node = "node-a"
 burst = 40
 interval = "2ms"
 panic_every = 0
-`, addrA, addrB)
+`, redisURL, peerURL)
 }
 
-func nodeBConfig(addrA, addrB string) string {
+func nodeBConfig(redisURL, peerURL string) string {
 	return fmt.Sprintf(`node_id = "node-b"
-listen_addr = %q
+redis_url = %q
 metrics_addr = "127.0.0.1:0"
 drain_timeout = "2s"
 boot_timeout = "8s"
 
 [[peers]]
 node_id = "node-a"
-addr = %q
+redis_url = %q
 
 [[supervisor]]
 id = "workers"
@@ -195,38 +185,59 @@ supervisor = "workers"
 depends_on = ["aggregator"]
 instances = 3
 node = "node-b"
-`, addrB, addrA)
+`, redisURL, peerURL)
 }
 
-func TestPipelineDistributedOverQUICWithSameActors(t *testing.T) {
-	addrA := reserveUDP(t)
-	addrB := reserveUDP(t)
-	cfgA, err := tower.ParseConfig(nodeAConfig(addrA, addrB))
+func TestPipelineDistributedOverRedisWithSameActors(t *testing.T) {
+	mrA := miniredis.RunT(t)
+	mrB := miniredis.RunT(t)
+	redisURLA := "redis://" + mrA.Addr()
+	redisURLB := "redis://" + mrB.Addr()
+	cfgA, err := tower.ParseConfig(nodeAConfig(redisURLA, redisURLB))
 	if err != nil {
 		t.Fatalf("ParseConfig A: %v", err)
 	}
-	cfgB, err := tower.ParseConfig(nodeBConfig(addrA, addrB))
+	cfgB, err := tower.ParseConfig(nodeBConfig(redisURLB, redisURLA))
 	if err != nil {
 		t.Fatalf("ParseConfig B: %v", err)
 	}
-
-	qA, err := transport.NewQUIC(transport.QUICConfig{
-		NodeID: "node-a", ListenAddr: addrA,
-		Peers: map[string]string{"node-b": addrB}, Logger: quietLogger(),
+	realmA, err := transport.DefaultRedisRealm(redisURLA)
+	if err != nil {
+		t.Fatalf("realm A: %v", err)
+	}
+	realmB, err := transport.DefaultRedisRealm(redisURLB)
+	if err != nil {
+		t.Fatalf("realm B: %v", err)
+	}
+	nodeInstA := transport.RandomNodeInstanceID()
+	nodeInstB := transport.RandomNodeInstanceID()
+	qA, err := transport.NewRedis(transport.RedisConfig{
+		URL: redisURLA, Realm: realmA, NodeInstance: nodeInstA, NodeAlias: "node-a",
+		Peers: map[string]string{"node-b": redisURLB}, Logger: quietLogger(),
 	})
 	if err != nil {
-		t.Fatalf("NewQUIC A: %v", err)
+		t.Fatalf("NewRedis A: %v", err)
 	}
-	qB, err := transport.NewQUIC(transport.QUICConfig{
-		NodeID: "node-b", ListenAddr: addrB,
-		Peers: map[string]string{"node-a": addrA}, Logger: quietLogger(),
+	qB, err := transport.NewRedis(transport.RedisConfig{
+		URL: redisURLB, Realm: realmB, NodeInstance: nodeInstB, NodeAlias: "node-b",
+		Peers: map[string]string{"node-a": redisURLA}, Logger: quietLogger(),
 	})
 	if err != nil {
-		t.Fatalf("NewQUIC B: %v", err)
+		t.Fatalf("NewRedis B: %v", err)
 	}
-	rtA := actor.NewRuntime("node-a", qA, actor.NoopMetrics{})
-	rtB := actor.NewRuntime("node-b", qB, actor.NoopMetrics{})
-	regA, regB := registry.NewService(), registry.NewService()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := qA.Start(ctx); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	if err := qB.Start(ctx); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	defer qA.Close()
+	defer qB.Close()
+	rtA := actor.NewRuntime(realmA, nodeInstA, "node-a", qA, actor.NoopMetrics{})
+	rtB := actor.NewRuntime(realmB, nodeInstB, "node-b", qB, actor.NoopMetrics{})
+	regA, regB := registry.NewService(rtA), registry.NewService(rtB)
 	defer regA.Close()
 	defer regB.Close()
 	rtA.SetNameRegistry(regA)
@@ -239,16 +250,6 @@ func TestPipelineDistributedOverQUICWithSameActors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tower.New B: %v", err)
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := qA.Start(ctx); err != nil {
-		t.Fatalf("Start A: %v", err)
-	}
-	if err := qB.Start(ctx); err != nil {
-		t.Fatalf("Start B: %v", err)
-	}
-	defer qA.Close()
-	defer qB.Close()
 	t.Cleanup(func() {
 		twB.Shutdown()
 		twA.Shutdown()

@@ -61,8 +61,8 @@ func newTestTower(t *testing.T, cfgText string, factories map[string]actor.Facto
 	if metrics == nil {
 		metrics = actor.NoopMetrics{}
 	}
-	rt := actor.NewRuntime(cfg.NodeID, nil, metrics)
-	nameRegistry := registry.NewService()
+	rt := actor.NewRuntime(7, 1042, cfg.NodeID, nil, metrics)
+	nameRegistry := registry.NewService(rt)
 	rt.SetNameRegistry(nameRegistry)
 	t.Cleanup(nameRegistry.Close)
 	tw, err := New(Options{
@@ -105,7 +105,6 @@ func snap(tw *Tower, id string) (ActorSnapshot, bool) {
 
 func baseNodeConfig(body string) string {
 	return fmt.Sprintf(`node_id = "n1"
-listen_addr = "127.0.0.1:0"
 metrics_addr = "127.0.0.1:0"
 drain_timeout = "1s"
 boot_timeout = "2s"
@@ -175,8 +174,8 @@ node = "n1"
 	})
 	afterA, _ := snap(tw, "a")
 	afterB, _ := snap(tw, "b")
-	if afterA.Epoch != beforeA.Epoch {
-		t.Fatalf("node epoch changed on actor restart: before=%d after=%d", beforeA.Epoch, afterA.Epoch)
+	if afterA.NodeInstanceID != beforeA.NodeInstanceID {
+		t.Fatalf("node instance changed on actor restart: before=%d after=%d", beforeA.NodeInstanceID, afterA.NodeInstanceID)
 	}
 	if afterB.ActorID != beforeB.ActorID || afterB.Restarts != 0 {
 		t.Fatalf("healthy actor b changed: before=%+v after=%+v", beforeB, afterB)
@@ -191,10 +190,10 @@ node = "n1"
 	var down, started bool
 	for len(events) > 0 {
 		ev := <-events
-		if d := ev.GetActorDown(); d != nil && d.ActorName == "a" && d.ActorId == uint64(beforeA.ActorID) && d.Epoch == beforeA.Epoch && d.Reason == "panic" {
+		if d := ev.GetActorDown(); d != nil && d.ActorName == "a" && d.ActorId == uint64(beforeA.ActorID) && d.GetNodeInstanceId() == beforeA.NodeInstanceID && d.Reason == "panic" {
 			down = true
 		}
-		if s := ev.GetActorStarted(); s != nil && s.ActorName == "a" && s.ActorId == uint64(afterA.ActorID) && s.Epoch == afterA.Epoch {
+		if s := ev.GetActorStarted(); s != nil && s.ActorName == "a" && s.ActorId == uint64(afterA.ActorID) && s.GetNodeInstanceId() == afterA.NodeInstanceID {
 			started = true
 		}
 	}
@@ -266,7 +265,7 @@ node = "n1"
 	if afterB.ActorID <= beforeB.ActorID || afterC.ActorID <= beforeC.ActorID {
 		t.Fatalf("numeric IDs did not advance: b %d->%d c %d->%d", beforeB.ActorID, afterB.ActorID, beforeC.ActorID, afterC.ActorID)
 	}
-	if afterB.Epoch != beforeB.Epoch || afterC.Epoch != beforeC.Epoch {
+	if afterB.NodeInstanceID != beforeB.NodeInstanceID || afterC.NodeInstanceID != beforeC.NodeInstanceID {
 		t.Fatalf("node epoch must not change on actor restart")
 	}
 	mu.Lock()
@@ -391,8 +390,8 @@ node = "n1"
 	})
 	afterEscalation, _ := snap(tw, "a")
 	b, _ := snap(tw, "b")
-	if afterEscalation.Epoch != afterFirst.Epoch {
-		t.Fatalf("node epoch changed: before=%d after=%d", afterFirst.Epoch, afterEscalation.Epoch)
+	if afterEscalation.NodeInstanceID != afterFirst.NodeInstanceID {
+		t.Fatalf("node instance changed: before=%d after=%d", afterFirst.NodeInstanceID, afterEscalation.NodeInstanceID)
 	}
 	if b.ActorID != beforeB.ActorID || b.State != "running" || b.Restarts != 0 {
 		t.Fatalf("healthy sibling b affected by child supervisor restart: before=%+v after=%+v", beforeB, b)

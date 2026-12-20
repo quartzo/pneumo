@@ -1,20 +1,31 @@
 package registry
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"pneumo/pkg/actor"
+	registrypb "pneumo/pkg/pb/registry"
 )
 
-func ref(node string, epoch uint64, id actor.ActorID) actor.ActorRef {
-	return actor.ActorRef{NodeID: node, Epoch: epoch, ActorID: id}
+func newTestService(t *testing.T) (*actor.Runtime, *Service) {
+	t.Helper()
+	rt := actor.NewRuntime(7, 1042, "node-a", nil, actor.NoopMetrics{})
+	s := NewService(rt)
+	rt.SetNameRegistry(s)
+	t.Cleanup(s.Close)
+	return rt, s
 }
 
-func TestServiceMapsNamesToImmutableActorRefs(t *testing.T) {
-	s := NewService()
-	defer s.Close()
+func ref(realm, node uint64, id actor.ActorID) actor.ActorRef {
+	return actor.ActorRef{Realm: realm, Node: node, ActorID: id}
+}
 
-	r1 := ref("node-a", 7, 10)
+func TestServiceMapsLocalNamesToImmutableActorRefs(t *testing.T) {
+	rt, s := newTestService(t)
+
+	r1 := ref(7, 1042, 10)
 	changed := s.Changed()
 	s.BindLocal("worker-0", r1, "worker")
 	select {
@@ -27,18 +38,12 @@ func TestServiceMapsNamesToImmutableActorRefs(t *testing.T) {
 		t.Fatalf("Resolve = %v, %v; want %v", got, ok, r1)
 	}
 
-	// Restart of the same actor: same name, new numeric ID, same node Epoch.
-	r2 := ref("node-a", 7, 11)
+	r2 := rt.LocalRef(11)
 	s.BindLocal("worker-0", r2, "worker")
 	got, ok = s.Resolve("worker-0")
 	if !ok || got != r2 {
 		t.Fatalf("after rebind Resolve = %v, %v; want %v", got, ok, r2)
 	}
-	if got == r1 {
-		t.Fatal("name still points to the old ActorRef")
-	}
-
-	// Unbinding with the stale ref must not remove the new binding.
 	s.UnbindLocal("worker-0", r1)
 	if got, ok := s.Resolve("worker-0"); !ok || got != r2 {
 		t.Fatalf("stale unbind removed binding: %v, %v", got, ok)
@@ -49,31 +54,31 @@ func TestServiceMapsNamesToImmutableActorRefs(t *testing.T) {
 	}
 }
 
-func TestServiceReplicationOwnershipAndPeerCleanup(t *testing.T) {
-	s := NewService()
-	defer s.Close()
+func TestServiceAnswersLookupMessages(t *testing.T) {
+	rt, s := newTestService(t)
+	local := rt.LocalRef(42)
+	s.BindLocal("worker-0", local, "worker")
 
-	local := ref("node-a", 1, 5)
-	remote := ref("node-b", 9, 5) // same numeric ID on another node is a different ref
-	s.BindLocal("aggregator", local, "aggregator")
-	s.BindRemote("aggregator", remote, "aggregator")
-	if got, _ := s.Resolve("aggregator"); got != local {
-		t.Fatalf("remote bind stole a locally owned name: got %v, want %v", got, local)
+	registryRef := rt.LocalRef(actor.SystemRegistryActorID)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	msg, err := actor.Ask(ctx, rt.Target(registryRef), &registrypb.LookupNameRequest{Name: "worker-0"})
+	if err != nil {
+		t.Fatalf("lookup Ask: %v", err)
+	}
+	resp, ok := msg.(*registrypb.LookupNameResponse)
+	if !ok || !resp.GetFound() {
+		t.Fatalf("lookup response = %#v", msg)
+	}
+	if resp.GetRealm() != local.Realm || resp.GetNode() != local.Node || resp.GetActor() != uint64(local.ActorID) {
+		t.Fatalf("lookup response = %+v, want %v", resp, local)
 	}
 
-	worker := ref("node-b", 9, 20)
-	s.BindRemote("worker-0", worker, "worker")
-	newWorker := ref("node-b", 9, 21)
-	s.BindRemote("worker-0", newWorker, "worker")
-	if got, _ := s.Resolve("worker-0"); got != newWorker {
-		t.Fatalf("same-owner rebind = %v, want %v", got, newWorker)
+	msg, err = actor.Ask(ctx, rt.Target(registryRef), &registrypb.LookupNameRequest{Name: "missing"})
+	if err != nil {
+		t.Fatalf("lookup missing Ask: %v", err)
 	}
-
-	s.ClearNode("node-b")
-	if _, ok := s.Resolve("worker-0"); ok {
-		t.Fatal("peer cleanup left remote binding behind")
-	}
-	if got, ok := s.Resolve("aggregator"); !ok || got != local {
-		t.Fatalf("peer cleanup removed local binding: %v, %v", got, ok)
+	if resp, ok := msg.(*registrypb.LookupNameResponse); !ok || resp.GetFound() {
+		t.Fatalf("missing lookup = %#v, want found=false", msg)
 	}
 }

@@ -13,14 +13,13 @@ import (
 type Crash struct {
 	ActorID   ActorID
 	ActorType string
-	Epoch     uint64
 	Reason    string
 	Err       error
 	Stack     []byte
 }
 
 func (c *Crash) Error() string {
-	return fmt.Sprintf("actor %d (node epoch %d) crashed: %v", c.ActorID, c.Epoch, c.Err)
+	return fmt.Sprintf("actor %d crashed: %v", c.ActorID, c.Err)
 }
 
 // Loop is the single goroutine that owns an actor incarnation. It consumes its
@@ -52,7 +51,6 @@ func (l *Loop) Run(ctx context.Context) *Crash {
 		if crash != nil {
 			crash.ActorID = l.ActorID
 			crash.ActorType = l.ActorType
-			crash.Epoch = l.Mailbox.Epoch()
 			if crash.Reason == "" {
 				crash.Reason = "panic"
 			}
@@ -68,14 +66,14 @@ func (l *Loop) process(ctx context.Context, msg *Message) (crash *Crash) {
 		}
 	}()
 
-	handlerCtx := WithSender(ctx, msg.SenderID)
+	handlerCtx := WithSender(ctx, msg.Sender.ActorID)
 	resp, err := l.Handler.Handle(handlerCtx, msg)
 	if err != nil {
 		// A handler error is an application result, not a crash: no reply is
 		// sent and an Ask caller observes only its own timeout.
 		return nil
 	}
-	if resp != nil && msg.CorrelationID != "" && msg.ReplyTo != 0 && l.Reply != nil {
+	if resp != nil && msg.CorrelationID != "" && !msg.ReplyTo.IsZero() && l.Reply != nil {
 		l.Reply(msg, resp)
 	}
 	return nil

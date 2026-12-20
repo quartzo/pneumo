@@ -1,7 +1,7 @@
-// Package registry implements the well-known name registry as a special
-// system actor with its own mailbox and loop. It maps names to immutable
-// ActorRefs; it is not the actor identity and it is not the local mailbox
-// directory.
+// Package registry implements the node-local well-known name registry as a
+// system actor with its own mailbox and loop. It maps names of actors on this
+// node to their current ActorRef. There is no replicated registry: a remote
+// node that needs a name asks this actor directly.
 package registry
 
 import (
@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"pneumo/pkg/actor"
+	registrypb "pneumo/pkg/pb/registry"
 )
 
 // Binding is the current ActorRef registered under a well-known name.
@@ -34,15 +35,12 @@ type unbindCmd struct {
 	done chan struct{}
 }
 
-type clearNodeCmd struct {
-	nodeID string
-	done   chan struct{}
-}
-
-// Service is the special registry actor. Its mailbox serializes all mutations;
-// readers use an immutable snapshot so Tell does not perform a message round
-// trip just to resolve a name.
+// Service is both the registry actor and the storage behind it. Mutations are
+// messages processed by its loop; lookups read an immutable snapshot. Remote
+// LookupNameRequest messages arrive in the same mailbox through the runtime.
 type Service struct {
+	rt       *actor.Runtime
+	actorID  actor.ActorID
 	mailbox  *actor.Mailbox
 	loopDone chan struct{}
 	closed   sync.Once
@@ -55,19 +53,26 @@ type Service struct {
 
 var _ actor.NameRegistry = (*Service)(nil)
 
-func NewService() *Service {
+func NewService(rt *actor.Runtime) *Service {
 	s := &Service{
-		mailbox:  actor.NewMailbox(0, nil),
+		rt:       rt,
+		actorID:  actor.SystemRegistryActorID,
 		loopDone: make(chan struct{}),
 		changed:  make(chan struct{}),
 	}
 	empty := make(map[string]Binding)
 	s.snapshot.Store(&empty)
+	s.mailbox = rt.NewMailbox("registry", rt.Epoch())
+	rt.RegisterLocal(s.actorID, "", "registry", s.mailbox, actor.StateRunning)
+
 	loop := &actor.Loop{
+		ActorID:   s.actorID,
 		ActorType: "registry",
+		NodeID:    rt.NodeID(),
 		Mailbox:   s.mailbox,
 		Handler:   actor.HandlerFunc(s.handle),
 		Metrics:   actor.NoopMetrics{},
+		Reply:     rt.SendReply,
 	}
 	go func() {
 		defer close(s.loopDone)
@@ -76,7 +81,7 @@ func NewService() *Service {
 	return s
 }
 
-// Close stops the registry actor. It is called after actors and transports.
+// Close stops the registry actor after actors and transports have stopped.
 func (s *Service) Close() {
 	s.closed.Do(func() {
 		s.mailbox.Close()
@@ -85,16 +90,22 @@ func (s *Service) Close() {
 }
 
 func (s *Service) handle(_ context.Context, msg *actor.Message) (proto.Message, error) {
-	switch cmd := msg.Payload.(type) {
+	switch payload := msg.Payload.(type) {
 	case *bindCmd:
-		s.bind(cmd)
-		close(cmd.done)
+		s.bind(payload)
+		close(payload.done)
 	case *unbindCmd:
-		s.unbind(cmd)
-		close(cmd.done)
-	case *clearNodeCmd:
-		s.clearNode(cmd)
-		close(cmd.done)
+		s.unbind(payload)
+		close(payload.done)
+	case *registrypb.LookupNameRequest:
+		ref, ok := s.Resolve(payload.GetName())
+		resp := &registrypb.LookupNameResponse{Found: ok}
+		if ok {
+			resp.Realm = ref.Realm
+			resp.Node = ref.Node
+			resp.Actor = uint64(ref.ActorID)
+		}
+		return resp, nil
 	}
 	return nil, nil
 }
@@ -104,11 +115,6 @@ func (s *Service) bind(cmd *bindCmd) {
 		return
 	}
 	cur := *s.snapshot.Load()
-	if existing, ok := cur[cmd.name]; ok && existing.Ref.NodeID != cmd.ref.NodeID {
-		// First owner wins. This prevents a remote registration from stealing
-		// a name already owned by another node.
-		return
-	}
 	next := clone(cur)
 	next[cmd.name] = Binding{Name: cmd.name, Ref: cmd.ref, ActorType: cmd.actorType}
 	s.publish(next)
@@ -123,21 +129,6 @@ func (s *Service) unbind(cmd *unbindCmd) {
 	next := clone(cur)
 	delete(next, cmd.name)
 	s.publish(next)
-}
-
-func (s *Service) clearNode(cmd *clearNodeCmd) {
-	cur := *s.snapshot.Load()
-	next := clone(cur)
-	changed := false
-	for name, b := range next {
-		if b.Ref.NodeID == cmd.nodeID {
-			delete(next, name)
-			changed = true
-		}
-	}
-	if changed {
-		s.publish(next)
-	}
 }
 
 func clone(src map[string]Binding) map[string]Binding {
@@ -167,41 +158,32 @@ func (s *Service) Changed() <-chan struct{} {
 	return s.changed
 }
 
-// All mutation methods enqueue a message in the registry actor's mailbox and
+// BindLocal and UnbindLocal enqueue a message in the registry actor mailbox and
 // wait for the loop to apply it. This gives lifecycle code (bind on start,
-// unbind on crash) a defined happens-before with subsequent name lookups.
+// unbind on crash) a defined happens-before with later lookups.
 
 func (s *Service) BindLocal(name string, ref actor.ActorRef, actorType string) {
-	s.submit(&bindCmd{name: name, ref: ref, actorType: actorType})
-}
-
-func (s *Service) BindRemote(name string, ref actor.ActorRef, actorType string) {
-	s.submit(&bindCmd{name: name, ref: ref, actorType: actorType})
+	done := make(chan struct{})
+	if !s.mailbox.Deliver(&actor.Message{
+		Target:  s.rt.LocalRef(s.actorID),
+		Type:    "registry.bind",
+		Payload: &bindCmd{name: name, ref: ref, actorType: actorType, done: done},
+	}) {
+		return
+	}
+	select {
+	case <-done:
+	case <-s.loopDone:
+	}
 }
 
 func (s *Service) UnbindLocal(name string, ref actor.ActorRef) {
-	s.submit(&unbindCmd{name: name, ref: ref})
-}
-
-func (s *Service) UnbindRemote(name string, ref actor.ActorRef) {
-	s.submit(&unbindCmd{name: name, ref: ref})
-}
-
-func (s *Service) ClearNode(nodeID string) {
-	s.submit(&clearNodeCmd{nodeID: nodeID})
-}
-
-func (s *Service) submit(payload any) {
 	done := make(chan struct{})
-	switch cmd := payload.(type) {
-	case *bindCmd:
-		cmd.done = done
-	case *unbindCmd:
-		cmd.done = done
-	case *clearNodeCmd:
-		cmd.done = done
-	}
-	if !s.mailbox.Deliver(&actor.Message{Type: "registry.command", Payload: payload}) {
+	if !s.mailbox.Deliver(&actor.Message{
+		Target:  s.rt.LocalRef(s.actorID),
+		Type:    "registry.unbind",
+		Payload: &unbindCmd{name: name, ref: ref, done: done},
+	}) {
 		return
 	}
 	select {

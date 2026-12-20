@@ -21,25 +21,142 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// Envelope is the unit sent between nodes. Actor IDs are numeric and allocated
-// by the owning node; well-known names never travel in an envelope.
+// ActorAddress is the complete numeric mailbox identity:
+// (realm, node instance, actor incarnation).
+type ActorAddress struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Realm         uint64                 `protobuf:"varint,1,opt,name=realm,proto3" json:"realm,omitempty"`
+	Node          uint64                 `protobuf:"varint,2,opt,name=node,proto3" json:"node,omitempty"`
+	Actor         uint64                 `protobuf:"varint,3,opt,name=actor,proto3" json:"actor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ActorAddress) Reset() {
+	*x = ActorAddress{}
+	mi := &file_envelope_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ActorAddress) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ActorAddress) ProtoMessage() {}
+
+func (x *ActorAddress) ProtoReflect() protoreflect.Message {
+	mi := &file_envelope_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ActorAddress.ProtoReflect.Descriptor instead.
+func (*ActorAddress) Descriptor() ([]byte, []int) {
+	return file_envelope_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *ActorAddress) GetRealm() uint64 {
+	if x != nil {
+		return x.Realm
+	}
+	return 0
+}
+
+func (x *ActorAddress) GetNode() uint64 {
+	if x != nil {
+		return x.Node
+	}
+	return 0
+}
+
+func (x *ActorAddress) GetActor() uint64 {
+	if x != nil {
+		return x.Actor
+	}
+	return 0
+}
+
+// RealmHint lets a receiving realm learn how to publish replies or forwarded
+// messages back to another realm. It is only attached on cross-realm traffic.
+type RealmHint struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Realm         uint64                 `protobuf:"varint,1,opt,name=realm,proto3" json:"realm,omitempty"`
+	RedisUrl      string                 `protobuf:"bytes,2,opt,name=redis_url,json=redisUrl,proto3" json:"redis_url,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RealmHint) Reset() {
+	*x = RealmHint{}
+	mi := &file_envelope_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RealmHint) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RealmHint) ProtoMessage() {}
+
+func (x *RealmHint) ProtoReflect() protoreflect.Message {
+	mi := &file_envelope_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RealmHint.ProtoReflect.Descriptor instead.
+func (*RealmHint) Descriptor() ([]byte, []int) {
+	return file_envelope_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *RealmHint) GetRealm() uint64 {
+	if x != nil {
+		return x.Realm
+	}
+	return 0
+}
+
+func (x *RealmHint) GetRedisUrl() string {
+	if x != nil {
+		return x.RedisUrl
+	}
+	return ""
+}
+
+// Envelope is published on the Redis channel derived from target. Sender and
+// reply_to are complete actor addresses, so replies route without connection
+// affinity.
 type Envelope struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	TargetActorId  uint64                 `protobuf:"varint,1,opt,name=target_actor_id,json=targetActorId,proto3" json:"target_actor_id,omitempty"`
-	TargetEpoch    uint64                 `protobuf:"varint,2,opt,name=target_epoch,json=targetEpoch,proto3" json:"target_epoch,omitempty"` // node incarnation (creation)
-	SenderActorId  uint64                 `protobuf:"varint,3,opt,name=sender_actor_id,json=senderActorId,proto3" json:"sender_actor_id,omitempty"`
-	MsgType        string                 `protobuf:"bytes,4,opt,name=msg_type,json=msgType,proto3" json:"msg_type,omitempty"`
-	Payload        []byte                 `protobuf:"bytes,5,opt,name=payload,proto3" json:"payload,omitempty"`
-	CorrelationId  string                 `protobuf:"bytes,6,opt,name=correlation_id,json=correlationId,proto3" json:"correlation_id,omitempty"`
-	ReplyToActorId uint64                 `protobuf:"varint,7,opt,name=reply_to_actor_id,json=replyToActorId,proto3" json:"reply_to_actor_id,omitempty"`
-	TraceId        []byte                 `protobuf:"bytes,8,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Target        *ActorAddress          `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	Sender        *ActorAddress          `protobuf:"bytes,2,opt,name=sender,proto3" json:"sender,omitempty"`
+	ReplyTo       *ActorAddress          `protobuf:"bytes,3,opt,name=reply_to,json=replyTo,proto3" json:"reply_to,omitempty"`
+	MsgType       string                 `protobuf:"bytes,4,opt,name=msg_type,json=msgType,proto3" json:"msg_type,omitempty"`
+	Payload       []byte                 `protobuf:"bytes,5,opt,name=payload,proto3" json:"payload,omitempty"`
+	CorrelationId string                 `protobuf:"bytes,6,opt,name=correlation_id,json=correlationId,proto3" json:"correlation_id,omitempty"`
+	TraceId       []byte                 `protobuf:"bytes,7,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
+	RouteHints    []*RealmHint           `protobuf:"bytes,8,rep,name=route_hints,json=routeHints,proto3" json:"route_hints,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Envelope) Reset() {
 	*x = Envelope{}
-	mi := &file_envelope_proto_msgTypes[0]
+	mi := &file_envelope_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -51,7 +168,7 @@ func (x *Envelope) String() string {
 func (*Envelope) ProtoMessage() {}
 
 func (x *Envelope) ProtoReflect() protoreflect.Message {
-	mi := &file_envelope_proto_msgTypes[0]
+	mi := &file_envelope_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -64,28 +181,28 @@ func (x *Envelope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Envelope.ProtoReflect.Descriptor instead.
 func (*Envelope) Descriptor() ([]byte, []int) {
-	return file_envelope_proto_rawDescGZIP(), []int{0}
+	return file_envelope_proto_rawDescGZIP(), []int{2}
 }
 
-func (x *Envelope) GetTargetActorId() uint64 {
+func (x *Envelope) GetTarget() *ActorAddress {
 	if x != nil {
-		return x.TargetActorId
+		return x.Target
 	}
-	return 0
+	return nil
 }
 
-func (x *Envelope) GetTargetEpoch() uint64 {
+func (x *Envelope) GetSender() *ActorAddress {
 	if x != nil {
-		return x.TargetEpoch
+		return x.Sender
 	}
-	return 0
+	return nil
 }
 
-func (x *Envelope) GetSenderActorId() uint64 {
+func (x *Envelope) GetReplyTo() *ActorAddress {
 	if x != nil {
-		return x.SenderActorId
+		return x.ReplyTo
 	}
-	return 0
+	return nil
 }
 
 func (x *Envelope) GetMsgType() string {
@@ -109,13 +226,6 @@ func (x *Envelope) GetCorrelationId() string {
 	return ""
 }
 
-func (x *Envelope) GetReplyToActorId() uint64 {
-	if x != nil {
-		return x.ReplyToActorId
-	}
-	return 0
-}
-
 func (x *Envelope) GetTraceId() []byte {
 	if x != nil {
 		return x.TraceId
@@ -123,366 +233,35 @@ func (x *Envelope) GetTraceId() []byte {
 	return nil
 }
 
-// ControlMessage travels on the dedicated control stream between two nodes.
-type ControlMessage struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Types that are valid to be assigned to Kind:
-	//
-	//	*ControlMessage_Heartbeat
-	//	*ControlMessage_ActorRegister
-	//	*ControlMessage_ActorDown
-	Kind          isControlMessage_Kind `protobuf_oneof:"kind"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ControlMessage) Reset() {
-	*x = ControlMessage{}
-	mi := &file_envelope_proto_msgTypes[1]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ControlMessage) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ControlMessage) ProtoMessage() {}
-
-func (x *ControlMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_envelope_proto_msgTypes[1]
+func (x *Envelope) GetRouteHints() []*RealmHint {
 	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ControlMessage.ProtoReflect.Descriptor instead.
-func (*ControlMessage) Descriptor() ([]byte, []int) {
-	return file_envelope_proto_rawDescGZIP(), []int{1}
-}
-
-func (x *ControlMessage) GetKind() isControlMessage_Kind {
-	if x != nil {
-		return x.Kind
+		return x.RouteHints
 	}
 	return nil
-}
-
-func (x *ControlMessage) GetHeartbeat() *Heartbeat {
-	if x != nil {
-		if x, ok := x.Kind.(*ControlMessage_Heartbeat); ok {
-			return x.Heartbeat
-		}
-	}
-	return nil
-}
-
-func (x *ControlMessage) GetActorRegister() *ActorRegister {
-	if x != nil {
-		if x, ok := x.Kind.(*ControlMessage_ActorRegister); ok {
-			return x.ActorRegister
-		}
-	}
-	return nil
-}
-
-func (x *ControlMessage) GetActorDown() *ActorDown {
-	if x != nil {
-		if x, ok := x.Kind.(*ControlMessage_ActorDown); ok {
-			return x.ActorDown
-		}
-	}
-	return nil
-}
-
-type isControlMessage_Kind interface {
-	isControlMessage_Kind()
-}
-
-type ControlMessage_Heartbeat struct {
-	Heartbeat *Heartbeat `protobuf:"bytes,1,opt,name=heartbeat,proto3,oneof"`
-}
-
-type ControlMessage_ActorRegister struct {
-	ActorRegister *ActorRegister `protobuf:"bytes,2,opt,name=actor_register,json=actorRegister,proto3,oneof"`
-}
-
-type ControlMessage_ActorDown struct {
-	ActorDown *ActorDown `protobuf:"bytes,3,opt,name=actor_down,json=actorDown,proto3,oneof"`
-}
-
-func (*ControlMessage_Heartbeat) isControlMessage_Kind() {}
-
-func (*ControlMessage_ActorRegister) isControlMessage_Kind() {}
-
-func (*ControlMessage_ActorDown) isControlMessage_Kind() {}
-
-type Heartbeat struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	UnixNano      int64                  `protobuf:"varint,2,opt,name=unix_nano,json=unixNano,proto3" json:"unix_nano,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *Heartbeat) Reset() {
-	*x = Heartbeat{}
-	mi := &file_envelope_proto_msgTypes[2]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *Heartbeat) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*Heartbeat) ProtoMessage() {}
-
-func (x *Heartbeat) ProtoReflect() protoreflect.Message {
-	mi := &file_envelope_proto_msgTypes[2]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use Heartbeat.ProtoReflect.Descriptor instead.
-func (*Heartbeat) Descriptor() ([]byte, []int) {
-	return file_envelope_proto_rawDescGZIP(), []int{2}
-}
-
-func (x *Heartbeat) GetNodeId() string {
-	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
-func (x *Heartbeat) GetUnixNano() int64 {
-	if x != nil {
-		return x.UnixNano
-	}
-	return 0
-}
-
-// ActorRegister publishes a local incarnation. A running registration with a
-// non-empty name is also the replication message for the well-known registry.
-type ActorRegister struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ActorId       uint64                 `protobuf:"varint,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
-	ActorType     string                 `protobuf:"bytes,2,opt,name=actor_type,json=actorType,proto3" json:"actor_type,omitempty"`
-	NodeId        string                 `protobuf:"bytes,3,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,4,opt,name=epoch,proto3" json:"epoch,omitempty"`
-	State         string                 `protobuf:"bytes,5,opt,name=state,proto3" json:"state,omitempty"`
-	Name          string                 `protobuf:"bytes,6,opt,name=name,proto3" json:"name,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ActorRegister) Reset() {
-	*x = ActorRegister{}
-	mi := &file_envelope_proto_msgTypes[3]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ActorRegister) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ActorRegister) ProtoMessage() {}
-
-func (x *ActorRegister) ProtoReflect() protoreflect.Message {
-	mi := &file_envelope_proto_msgTypes[3]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ActorRegister.ProtoReflect.Descriptor instead.
-func (*ActorRegister) Descriptor() ([]byte, []int) {
-	return file_envelope_proto_rawDescGZIP(), []int{3}
-}
-
-func (x *ActorRegister) GetActorId() uint64 {
-	if x != nil {
-		return x.ActorId
-	}
-	return 0
-}
-
-func (x *ActorRegister) GetActorType() string {
-	if x != nil {
-		return x.ActorType
-	}
-	return ""
-}
-
-func (x *ActorRegister) GetNodeId() string {
-	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
-func (x *ActorRegister) GetEpoch() uint64 {
-	if x != nil {
-		return x.Epoch
-	}
-	return 0
-}
-
-func (x *ActorRegister) GetState() string {
-	if x != nil {
-		return x.State
-	}
-	return ""
-}
-
-func (x *ActorRegister) GetName() string {
-	if x != nil {
-		return x.Name
-	}
-	return ""
-}
-
-type ActorDown struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ActorId       uint64                 `protobuf:"varint,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch,proto3" json:"epoch,omitempty"`
-	Reason        string                 `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
-	ActorType     string                 `protobuf:"bytes,4,opt,name=actor_type,json=actorType,proto3" json:"actor_type,omitempty"`
-	NodeId        string                 `protobuf:"bytes,5,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Name          string                 `protobuf:"bytes,6,opt,name=name,proto3" json:"name,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ActorDown) Reset() {
-	*x = ActorDown{}
-	mi := &file_envelope_proto_msgTypes[4]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ActorDown) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ActorDown) ProtoMessage() {}
-
-func (x *ActorDown) ProtoReflect() protoreflect.Message {
-	mi := &file_envelope_proto_msgTypes[4]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ActorDown.ProtoReflect.Descriptor instead.
-func (*ActorDown) Descriptor() ([]byte, []int) {
-	return file_envelope_proto_rawDescGZIP(), []int{4}
-}
-
-func (x *ActorDown) GetActorId() uint64 {
-	if x != nil {
-		return x.ActorId
-	}
-	return 0
-}
-
-func (x *ActorDown) GetEpoch() uint64 {
-	if x != nil {
-		return x.Epoch
-	}
-	return 0
-}
-
-func (x *ActorDown) GetReason() string {
-	if x != nil {
-		return x.Reason
-	}
-	return ""
-}
-
-func (x *ActorDown) GetActorType() string {
-	if x != nil {
-		return x.ActorType
-	}
-	return ""
-}
-
-func (x *ActorDown) GetNodeId() string {
-	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
-func (x *ActorDown) GetName() string {
-	if x != nil {
-		return x.Name
-	}
-	return ""
 }
 
 var File_envelope_proto protoreflect.FileDescriptor
 
 const file_envelope_proto_rawDesc = "" +
 	"\n" +
-	"\x0eenvelope.proto\x12\x12pneumo.envelope.v1\"\x9f\x02\n" +
-	"\bEnvelope\x12&\n" +
-	"\x0ftarget_actor_id\x18\x01 \x01(\x04R\rtargetActorId\x12!\n" +
-	"\ftarget_epoch\x18\x02 \x01(\x04R\vtargetEpoch\x12&\n" +
-	"\x0fsender_actor_id\x18\x03 \x01(\x04R\rsenderActorId\x12\x19\n" +
+	"\x0eenvelope.proto\x12\x12pneumo.envelope.v1\"N\n" +
+	"\fActorAddress\x12\x14\n" +
+	"\x05realm\x18\x01 \x01(\x04R\x05realm\x12\x12\n" +
+	"\x04node\x18\x02 \x01(\x04R\x04node\x12\x14\n" +
+	"\x05actor\x18\x03 \x01(\x04R\x05actor\">\n" +
+	"\tRealmHint\x12\x14\n" +
+	"\x05realm\x18\x01 \x01(\x04R\x05realm\x12\x1b\n" +
+	"\tredis_url\x18\x02 \x01(\tR\bredisUrl\"\xf2\x02\n" +
+	"\bEnvelope\x128\n" +
+	"\x06target\x18\x01 \x01(\v2 .pneumo.envelope.v1.ActorAddressR\x06target\x128\n" +
+	"\x06sender\x18\x02 \x01(\v2 .pneumo.envelope.v1.ActorAddressR\x06sender\x12;\n" +
+	"\breply_to\x18\x03 \x01(\v2 .pneumo.envelope.v1.ActorAddressR\areplyTo\x12\x19\n" +
 	"\bmsg_type\x18\x04 \x01(\tR\amsgType\x12\x18\n" +
 	"\apayload\x18\x05 \x01(\fR\apayload\x12%\n" +
-	"\x0ecorrelation_id\x18\x06 \x01(\tR\rcorrelationId\x12)\n" +
-	"\x11reply_to_actor_id\x18\a \x01(\x04R\x0ereplyToActorId\x12\x19\n" +
-	"\btrace_id\x18\b \x01(\fR\atraceId\"\xe3\x01\n" +
-	"\x0eControlMessage\x12=\n" +
-	"\theartbeat\x18\x01 \x01(\v2\x1d.pneumo.envelope.v1.HeartbeatH\x00R\theartbeat\x12J\n" +
-	"\x0eactor_register\x18\x02 \x01(\v2!.pneumo.envelope.v1.ActorRegisterH\x00R\ractorRegister\x12>\n" +
-	"\n" +
-	"actor_down\x18\x03 \x01(\v2\x1d.pneumo.envelope.v1.ActorDownH\x00R\tactorDownB\x06\n" +
-	"\x04kind\"A\n" +
-	"\tHeartbeat\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1b\n" +
-	"\tunix_nano\x18\x02 \x01(\x03R\bunixNano\"\xa2\x01\n" +
-	"\rActorRegister\x12\x19\n" +
-	"\bactor_id\x18\x01 \x01(\x04R\aactorId\x12\x1d\n" +
-	"\n" +
-	"actor_type\x18\x02 \x01(\tR\tactorType\x12\x17\n" +
-	"\anode_id\x18\x03 \x01(\tR\x06nodeId\x12\x14\n" +
-	"\x05epoch\x18\x04 \x01(\x04R\x05epoch\x12\x14\n" +
-	"\x05state\x18\x05 \x01(\tR\x05state\x12\x12\n" +
-	"\x04name\x18\x06 \x01(\tR\x04name\"\xa0\x01\n" +
-	"\tActorDown\x12\x19\n" +
-	"\bactor_id\x18\x01 \x01(\x04R\aactorId\x12\x14\n" +
-	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x16\n" +
-	"\x06reason\x18\x03 \x01(\tR\x06reason\x12\x1d\n" +
-	"\n" +
-	"actor_type\x18\x04 \x01(\tR\tactorType\x12\x17\n" +
-	"\anode_id\x18\x05 \x01(\tR\x06nodeId\x12\x12\n" +
-	"\x04name\x18\x06 \x01(\tR\x04nameB#Z!pneumo/pkg/pb/envelope;envelopepbb\x06proto3"
+	"\x0ecorrelation_id\x18\x06 \x01(\tR\rcorrelationId\x12\x19\n" +
+	"\btrace_id\x18\a \x01(\fR\atraceId\x12>\n" +
+	"\vroute_hints\x18\b \x03(\v2\x1d.pneumo.envelope.v1.RealmHintR\n" +
+	"routeHintsB#Z!pneumo/pkg/pb/envelope;envelopepbb\x06proto3"
 
 var (
 	file_envelope_proto_rawDescOnce sync.Once
@@ -496,23 +275,22 @@ func file_envelope_proto_rawDescGZIP() []byte {
 	return file_envelope_proto_rawDescData
 }
 
-var file_envelope_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_envelope_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 var file_envelope_proto_goTypes = []any{
-	(*Envelope)(nil),       // 0: pneumo.envelope.v1.Envelope
-	(*ControlMessage)(nil), // 1: pneumo.envelope.v1.ControlMessage
-	(*Heartbeat)(nil),      // 2: pneumo.envelope.v1.Heartbeat
-	(*ActorRegister)(nil),  // 3: pneumo.envelope.v1.ActorRegister
-	(*ActorDown)(nil),      // 4: pneumo.envelope.v1.ActorDown
+	(*ActorAddress)(nil), // 0: pneumo.envelope.v1.ActorAddress
+	(*RealmHint)(nil),    // 1: pneumo.envelope.v1.RealmHint
+	(*Envelope)(nil),     // 2: pneumo.envelope.v1.Envelope
 }
 var file_envelope_proto_depIdxs = []int32{
-	2, // 0: pneumo.envelope.v1.ControlMessage.heartbeat:type_name -> pneumo.envelope.v1.Heartbeat
-	3, // 1: pneumo.envelope.v1.ControlMessage.actor_register:type_name -> pneumo.envelope.v1.ActorRegister
-	4, // 2: pneumo.envelope.v1.ControlMessage.actor_down:type_name -> pneumo.envelope.v1.ActorDown
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	0, // 0: pneumo.envelope.v1.Envelope.target:type_name -> pneumo.envelope.v1.ActorAddress
+	0, // 1: pneumo.envelope.v1.Envelope.sender:type_name -> pneumo.envelope.v1.ActorAddress
+	0, // 2: pneumo.envelope.v1.Envelope.reply_to:type_name -> pneumo.envelope.v1.ActorAddress
+	1, // 3: pneumo.envelope.v1.Envelope.route_hints:type_name -> pneumo.envelope.v1.RealmHint
+	4, // [4:4] is the sub-list for method output_type
+	4, // [4:4] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_envelope_proto_init() }
@@ -520,18 +298,13 @@ func file_envelope_proto_init() {
 	if File_envelope_proto != nil {
 		return
 	}
-	file_envelope_proto_msgTypes[1].OneofWrappers = []any{
-		(*ControlMessage_Heartbeat)(nil),
-		(*ControlMessage_ActorRegister)(nil),
-		(*ControlMessage_ActorDown)(nil),
-	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_envelope_proto_rawDesc), len(file_envelope_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   3,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

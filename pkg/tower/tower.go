@@ -51,6 +51,8 @@ type Tower struct {
 	roots   []*supervisor.Handle
 	closing sync.Once
 
+	directory *directoryActor
+
 	// System actor that serves GetTree and forwards lifecycle events.
 	apiID       actor.ActorID
 	apiMailbox  *actor.Mailbox
@@ -105,7 +107,7 @@ func New(opts Options) (*Tower, error) {
 		rootSpecs: rootSpecs,
 	}
 	t.startAPIActor()
-	t.rt.AddPeerDownHook(t.dropPeerObservers)
+	t.directory = newDirectoryActor(t.rt, cfg, logger)
 	return t, nil
 }
 
@@ -140,12 +142,37 @@ func buildSupervisorTree(cfg *Config, rt *actor.Runtime, factories map[string]ac
 			return nil, fmt.Errorf("tower: actor %q references unknown supervisor %q", decl.ID, decl.Supervisor)
 		}
 		deps := make(map[string][]actor.Target, len(decl.DependsOn))
-		var depNames []string
+		type remoteDep struct{ node, name string }
+		var localNames []string
+		var remoteDeps []remoteDep
 		for _, depName := range decl.DependsOn {
 			depDecl := decls[depName]
 			for _, name := range depDecl.InstanceIDs() {
-				depNames = append(depNames, name)
-				deps[depName] = append(deps[depName], rt.NameTarget(name))
+				if depDecl.Node == cfg.NodeID {
+					localNames = append(localNames, name)
+					deps[depName] = append(deps[depName], rt.NameTarget(name))
+				} else {
+					remoteDeps = append(remoteDeps, remoteDep{node: depDecl.Node, name: name})
+					deps[depName] = append(deps[depName], rt.RemoteNameTarget(depDecl.Node, name))
+				}
+			}
+		}
+		var waitDeps func(ctx context.Context) error
+		if len(localNames) > 0 || len(remoteDeps) > 0 {
+			localNames := append([]string(nil), localNames...)
+			remoteDeps := append([]remoteDep(nil), remoteDeps...)
+			waitDeps = func(ctx context.Context) error {
+				for _, name := range localNames {
+					if err := rt.WaitLocalName(ctx, name); err != nil {
+						return fmt.Errorf("waiting for local dependency %q: %w", name, err)
+					}
+				}
+				for _, dep := range remoteDeps {
+					if err := rt.WaitRemoteName(ctx, dep.node, dep.name); err != nil {
+						return fmt.Errorf("waiting for remote dependency %s/%s: %w", dep.node, dep.name, err)
+					}
+				}
+				return nil
 			}
 		}
 		for i, name := range decl.InstanceIDs() {
@@ -157,7 +184,7 @@ func buildSupervisorTree(cfg *Config, rt *actor.Runtime, factories map[string]ac
 					Type:     decl.Type,
 					Index:    i,
 					Params:   decl.Params,
-					DepNames: append([]string(nil), depNames...),
+					WaitDeps: waitDeps,
 					Deps:     deps,
 					Factory:  factory,
 				},
@@ -235,25 +262,27 @@ func (t *Tower) Boot(ctx context.Context) error {
 			OnActorStarted: func(v supervisor.ActorView) {
 				t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_ActorStarted{
 					ActorStarted: &towerpb.ActorStarted{
-						ApplicationId: v.ApplicationID,
-						ActorId:       uint64(v.ActorID),
-						ActorName:     v.ActorName,
-						ActorType:     v.ActorType,
-						NodeId:        v.NodeID,
-						Epoch:         v.Epoch,
+						ApplicationId:  v.ApplicationID,
+						ActorId:        uint64(v.ActorID),
+						ActorName:      v.ActorName,
+						ActorType:      v.ActorType,
+						NodeId:         v.NodeID,
+						NodeInstanceId: v.Epoch,
+						RealmId:        t.rt.Realm(),
 					},
 				}})
 			},
 			OnActorDown: func(v supervisor.ActorView, reason string) {
 				t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_ActorDown{
 					ActorDown: &towerpb.ActorDownEvent{
-						ApplicationId: v.ApplicationID,
-						ActorId:       uint64(v.ActorID),
-						ActorName:     v.ActorName,
-						ActorType:     v.ActorType,
-						NodeId:        v.NodeID,
-						Epoch:         v.Epoch,
-						Reason:        reason,
+						ApplicationId:  v.ApplicationID,
+						ActorId:        uint64(v.ActorID),
+						ActorName:      v.ActorName,
+						ActorType:      v.ActorType,
+						NodeId:         v.NodeID,
+						NodeInstanceId: v.Epoch,
+						Reason:         reason,
+						RealmId:        t.rt.Realm(),
 					},
 				}})
 			},
@@ -297,11 +326,9 @@ func (t *Tower) Boot(ctx context.Context) error {
 	t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_TransportMode{
 		TransportMode: &towerpb.TransportMode{NodeId: t.cfg.NodeID, Mode: transport.ModeInMemory},
 	}})
-	if len(t.cfg.Peers) > 0 {
-		t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_TransportMode{
-			TransportMode: &towerpb.TransportMode{NodeId: t.cfg.NodeID, Mode: transport.ModeQUIC},
-		}})
-	}
+	t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_TransportMode{
+		TransportMode: &towerpb.TransportMode{NodeId: t.cfg.NodeID, Mode: transport.ModeRedis},
+	}})
 	return nil
 }
 
@@ -341,16 +368,17 @@ func (t *Tower) Shutdown() {
 
 // ActorSnapshot is one live or crashed local actor as shown by tree.
 type ActorSnapshot struct {
-	ApplicationID string
-	ActorID       actor.ActorID
-	ActorName     string
-	ActorType     string
-	NodeID        string
-	Epoch         uint64
-	State         string
-	MailboxDepth  uint64
-	Restarts      uint64
-	SupervisorID  string
+	ApplicationID  string
+	ActorID        actor.ActorID
+	ActorName      string
+	ActorType      string
+	NodeID         string // operator-facing alias
+	NodeInstanceID uint64
+	RealmID        uint64
+	State          string
+	MailboxDepth   uint64
+	Restarts       uint64
+	SupervisorID   string
 }
 
 // Snapshot reads the observability view published by supervisor actors. It is
@@ -360,16 +388,17 @@ func (t *Tower) Snapshot() []ActorSnapshot {
 	out := make([]ActorSnapshot, 0, len(views))
 	for _, v := range views {
 		out = append(out, ActorSnapshot{
-			ApplicationID: v.ApplicationID,
-			ActorID:       v.ActorID,
-			ActorName:     v.ActorName,
-			ActorType:     v.ActorType,
-			NodeID:        v.NodeID,
-			Epoch:         v.Epoch,
-			State:         string(v.State),
-			MailboxDepth:  v.MailboxDepth,
-			Restarts:      v.Restarts,
-			SupervisorID:  v.SupervisorID,
+			ApplicationID:  v.ApplicationID,
+			ActorID:        v.ActorID,
+			ActorName:      v.ActorName,
+			ActorType:      v.ActorType,
+			NodeID:         v.NodeID,
+			NodeInstanceID: v.Epoch,
+			RealmID:        t.rt.Realm(),
+			State:          string(v.State),
+			MailboxDepth:   v.MailboxDepth,
+			Restarts:       v.Restarts,
+			SupervisorID:   v.SupervisorID,
 		})
 	}
 	return out
@@ -380,16 +409,17 @@ func (t *Tower) treeResponse() *towerpb.GetTreeResponse {
 	resp := &towerpb.GetTreeResponse{NodeId: t.cfg.NodeID}
 	for _, a := range t.Snapshot() {
 		resp.Actors = append(resp.Actors, &towerpb.ActorNode{
-			ApplicationId: a.ApplicationID,
-			ActorId:       uint64(a.ActorID),
-			ActorName:     a.ActorName,
-			ActorType:     a.ActorType,
-			NodeId:        a.NodeID,
-			Epoch:         a.Epoch,
-			State:         a.State,
-			MailboxDepth:  a.MailboxDepth,
-			Restarts:      a.Restarts,
-			SupervisorId:  a.SupervisorID,
+			ApplicationId:  a.ApplicationID,
+			ActorId:        uint64(a.ActorID),
+			ActorName:      a.ActorName,
+			ActorType:      a.ActorType,
+			NodeId:         a.NodeID,
+			NodeInstanceId: a.NodeInstanceID,
+			RealmId:        a.RealmID,
+			State:          a.State,
+			MailboxDepth:   a.MailboxDepth,
+			Restarts:       a.Restarts,
+			SupervisorId:   a.SupervisorID,
 		})
 	}
 	return resp

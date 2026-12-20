@@ -17,10 +17,8 @@ var (
 
 // Mailbox is an unbounded FIFO queue. It has no capacity and no rejection
 // policy: a delivery is appended immediately or silently dropped because the
-// mailbox is draining, closed, or belongs to another Epoch.
+// mailbox is draining or closed.
 type Mailbox struct {
-	epoch uint64
-
 	mu        sync.Mutex
 	queue     []*Message
 	head      int
@@ -31,25 +29,22 @@ type Mailbox struct {
 	onDepth   func(delta int)
 }
 
-func NewMailbox(epoch uint64, onDepth func(delta int)) *Mailbox {
+func NewMailbox(_ uint64, onDepth func(delta int)) *Mailbox {
 	return &Mailbox{
-		epoch:     epoch,
 		accepting: true,
 		notify:    make(chan struct{}, 1),
 		onDepth:   onDepth,
 	}
 }
 
-func (m *Mailbox) Epoch() uint64 { return m.epoch }
-
-// Deliver appends msg if it targets this incarnation. The result is internal
-// to the runtime; Tell never exposes it to the sender.
+// Deliver appends msg to this mailbox incarnation. The result is internal to
+// the runtime; Tell never exposes it to the sender.
 func (m *Mailbox) Deliver(msg *Message) bool {
 	if msg == nil {
 		return false
 	}
 	m.mu.Lock()
-	if m.closed || !m.accepting || msg.TargetEpoch != m.epoch {
+	if m.closed || !m.accepting {
 		m.mu.Unlock()
 		return false
 	}

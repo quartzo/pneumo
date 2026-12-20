@@ -1,6 +1,6 @@
-// Package transport defines the node-to-node transport boundary. Local
-// deliveries never use this interface; they take the in-memory fast path in
-// the actor runtime.
+// Package transport defines the actor envelope bus. The v0 implementation is
+// Redis Pub/Sub; local deliveries never use this interface and take the
+// in-memory fast path in the actor runtime.
 package transport
 
 import (
@@ -11,27 +11,30 @@ import (
 
 const (
 	ModeInMemory = "in_memory"
-	ModeQUIC     = "quic"
+	ModeRedis    = "redis"
 )
 
-// Callbacks are invoked by a transport. Implementations must never block on
-// the callback: the runtime callback only appends to an unbounded mailbox,
-// updates the registry, or enqueues control work.
+// DefaultRedisURL is the implicit Redis/Tower realm when none is configured.
+const DefaultRedisURL = "redis://127.0.0.1:6379"
+
+// Callbacks are invoked by a transport. OnEnvelope is called from the Redis
+// subscriber goroutine; the runtime callback only enqueues into the local
+// unbounded mailbox or resolves a pending Ask.
 type Callbacks struct {
-	OnEnvelope func(peerNodeID string, env *envelopepb.Envelope)
-	OnControl  func(peerNodeID string, msg *envelopepb.ControlMessage)
-	OnPeerUp   func(peerNodeID string)
-	OnPeerDown func(peerNodeID string)
+	OnEnvelope func(env *envelopepb.Envelope)
 }
 
-// Transport sends envelopes to peers. Send and SendControl are fire-and-forget:
-// they enqueue without waiting for the network and return false only to report
-// that no active session was available, never to apply backpressure.
+// Transport publishes envelopes to the Redis realm and manages per-mailbox
+// subscriptions. Send is fire-and-forget: it enqueues into the directed actor
+// pair's unbounded queue and never waits for Redis.
 type Transport interface {
 	Start(ctx context.Context) error
-	Send(nodeID string, env *envelopepb.Envelope) bool
-	SendControl(nodeID string, msg *envelopepb.ControlMessage) bool
-	BroadcastControl(msg *envelopepb.ControlMessage)
+	Send(env *envelopepb.Envelope) bool
+	Subscribe(target *envelopepb.ActorAddress) error
+	Unsubscribe(target *envelopepb.ActorAddress)
+	ResolveNode(ctx context.Context, alias string) (realm, node uint64, err error)
+	ListNodes(ctx context.Context) (map[string]uint64, error)
+	InternRoute(rawURL string) error
 	SetCallbacks(Callbacks)
 	Mode() string
 	Close() error

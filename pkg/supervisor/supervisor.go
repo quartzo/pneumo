@@ -78,10 +78,9 @@ func (h *Handle) Start(ctx context.Context) error {
 	}
 	result := make(chan error, 1)
 	msg := &actor.Message{
-		TargetActorID: h.actorID,
-		TargetEpoch:   h.supervisor.opts.Runtime.Epoch(),
-		Type:          "supervisor.start",
-		Payload:       &startCmd{ctx: ctx, done: result},
+		Target:  h.supervisor.opts.Runtime.LocalRef(h.actorID),
+		Type:    "supervisor.start",
+		Payload: &startCmd{ctx: ctx, done: result},
 	}
 	if !h.supervisor.mailbox.Deliver(msg) {
 		return fmt.Errorf("supervisor %s is not accepting start", h.supervisor.id)
@@ -105,10 +104,9 @@ func (h *Handle) stop(ctx context.Context, graceful bool) error {
 	}
 	done := make(chan struct{})
 	msg := &actor.Message{
-		TargetActorID: h.actorID,
-		TargetEpoch:   h.supervisor.opts.Runtime.Epoch(),
-		Type:          "supervisor.stop",
-		Payload:       &stopCmd{graceful: graceful, done: done},
+		Target:  h.supervisor.opts.Runtime.LocalRef(h.actorID),
+		Type:    "supervisor.stop",
+		Payload: &stopCmd{graceful: graceful, done: done},
 	}
 	if !h.supervisor.mailbox.Deliver(msg) {
 		select {
@@ -284,36 +282,14 @@ func (s *Supervisor) boot(ctx context.Context) error {
 
 func (s *Supervisor) startChild(ctx context.Context, child *childState) error {
 	if child.spec.Actor != nil {
-		if err := s.waitDependencies(ctx, child.spec.Actor.DepNames); err != nil {
-			return err
+		if child.spec.Actor.WaitDeps != nil {
+			if err := child.spec.Actor.WaitDeps(ctx); err != nil {
+				return err
+			}
 		}
 		return s.startActorChild(child)
 	}
 	return s.startSupervisorChild(ctx, child)
-}
-
-func (s *Supervisor) waitDependencies(ctx context.Context, names []string) error {
-	if len(names) == 0 {
-		return nil
-	}
-	for {
-		changed := s.opts.Runtime.NamesChanged()
-		ready := true
-		for _, name := range names {
-			if _, ok := s.opts.Runtime.ResolveName(name); !ok {
-				ready = false
-				break
-			}
-		}
-		if ready {
-			return nil
-		}
-		select {
-		case <-changed:
-		case <-ctx.Done():
-			return fmt.Errorf("waiting for dependencies %v: %w", names, ctx.Err())
-		}
-	}
 }
 
 func (s *Supervisor) startActorChild(child *childState) error {
@@ -585,8 +561,10 @@ func (s *Supervisor) restartChild(child *childState, reason string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), s.opts.BootTimeout)
 	defer cancel()
 	if child.spec.Actor != nil {
-		if err := s.waitDependencies(ctx, child.spec.Actor.DepNames); err != nil {
-			return err
+		if child.spec.Actor.WaitDeps != nil {
+			if err := child.spec.Actor.WaitDeps(ctx); err != nil {
+				return err
+			}
 		}
 		if err := s.startActorChild(child); err != nil {
 			return err

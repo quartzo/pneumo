@@ -6,6 +6,7 @@
 package supervisor
 
 import (
+	"context"
 	"time"
 
 	"pneumo/pkg/actor"
@@ -41,7 +42,7 @@ type ActorSpec struct {
 	Type     string
 	Index    int
 	Params   any
-	DepNames []string
+	WaitDeps func(ctx context.Context) error
 	Deps     map[string][]actor.Target
 	Factory  actor.Factory
 }

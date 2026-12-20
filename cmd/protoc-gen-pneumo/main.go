@@ -51,7 +51,8 @@ func generateFile(gen *protogen.Plugin, file *protogen.File) error {
 	protoMessage := q(out, "google.golang.org/protobuf/proto", "Message")
 	actorTarget := q(out, actorImport, "Target")
 	actorMessage := q(out, actorImport, "Message")
-	actorTell := q(out, actorImport, "Tell")
+	actorTellFrom := q(out, actorImport, "TellFrom")
+	actorID := q(out, actorImport, "ActorID")
 	actorAsk := q(out, actorImport, "Ask")
 	unknownMessage := q(out, actorImport, "ErrUnknownMessage")
 
@@ -117,14 +118,16 @@ func generateFile(gen *protogen.Plugin, file *protogen.File) error {
 		out.P()
 
 		out.P("// ", ref, " is the typed client for a ", service.Desc.Name(), " actor. Its Target is either a fixed ActorRef or a well-known name resolved by the registry.")
-		out.P("type ", ref, " struct{ target ", actorTarget, " }")
+		out.P("type ", ref, " struct{ sender ", actorID, "; target ", actorTarget, " }")
 		out.P()
 		out.P("func New", ref, "(target ", actorTarget, ") *", ref, " { return &", ref, "{target: target} }")
+		out.P()
+		out.P("func (r *", ref, ") WithSender(sender ", actorID, ") *", ref, " { return &", ref, "{sender: sender, target: r.target} }")
 		out.P()
 		for _, method := range service.Methods {
 			in := "*" + out.QualifiedGoIdent(method.Input.GoIdent)
 			out.P("func (r *", ref, ") Tell", method.GoName, "(msg ", in, ") {")
-			out.P(actorTell, "(r.target, msg)")
+			out.P(actorTellFrom, "(r.sender, r.target, msg)")
 			out.P("}")
 			out.P()
 			if isEmpty(method) {

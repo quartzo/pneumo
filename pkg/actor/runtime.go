@@ -3,10 +3,8 @@ package actor
 import (
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,15 +14,14 @@ import (
 	"google.golang.org/protobuf/reflect/protoregistry"
 
 	envelopepb "pneumo/pkg/pb/envelope"
+	registrypb "pneumo/pkg/pb/registry"
 	"pneumo/pkg/transport"
 )
-
-const replyBit = uint64(1) << 63
 
 // LocalEntry is the directory record for a mailbox hosted by this runtime.
 type LocalEntry struct {
 	ActorID   ActorID
-	Name      string // well-known name; not part of the identity
+	Names     map[string]struct{} // well-known aliases; not identity
 	ActorType string
 	State     State
 	Mailbox   *Mailbox
@@ -37,25 +34,25 @@ func (e LocalEntry) deliver(msg *Message) bool {
 	return e.Mailbox.Deliver(msg)
 }
 
-// Runtime owns local mailboxes, allocates numeric ActorIDs, routes messages,
-// validates the node Epoch on delivery and matches Ask replies. Well-known
-// names live in a separate NameRegistry service.
+// Runtime owns local mailboxes, allocates numeric ActorIDs, routes messages
+// and matches Ask replies. ActorRef is (realm, node instance, actor ID):
+// same-node deliveries use an in-memory fast path; other nodes in the same
+// realm use the Redis Pub/Sub transport; names live in a node-local registry.
 type Runtime struct {
-	nodeID  string
-	epoch   uint64
-	nextID  atomic.Uint64
-	tr      transport.Transport
-	metrics Metrics
-	names   NameRegistry
+	realm     uint64
+	node      uint64
+	nodeAlias string
+	nextID    atomic.Uint64
+	tr        transport.Transport
+	metrics   Metrics
+	names     NameRegistry
 
 	localMu sync.RWMutex
 	local   map[ActorID]LocalEntry
-
-	peerDownMu    sync.RWMutex
-	peerDownHooks []func(nodeID string)
+	system  map[ActorID]LocalEntry // realm system namespace (node instance 0)
 
 	pendingMu sync.Mutex
-	pending   map[uint64]*pendingCall
+	pending   map[string]*pendingCall
 
 	monMu       sync.Mutex
 	monitors    map[MonitorRef]monitorEntry
@@ -65,8 +62,7 @@ type Runtime struct {
 }
 
 type pendingCall struct {
-	correlationID string
-	ch            chan askResult
+	ch chan askResult
 }
 
 type askResult struct {
@@ -76,65 +72,52 @@ type askResult struct {
 
 type deliveryMeta struct {
 	sender        ActorID
+	senderRef     ActorRef
 	correlationID string
-	replyTo       ActorID
+	replyTo       ActorRef
 }
 
-// NewRuntime wires the transport callbacks to the runtime. The transport is
-// started separately with Start. The node Epoch is fixed for this process
-// lifetime; actor restarts allocate new numeric ActorIDs within the Epoch.
-func NewRuntime(nodeID string, tr transport.Transport, metrics Metrics) *Runtime {
+// NewRuntime wires the transport callbacks and subscribes this node's reply
+// inbox. The transport must already be started. Node instance IDs are random
+// per boot and ActorIDs are monotonic within that boot; system IDs 1 and 2 are
+// reserved for the registry and the reply inbox.
+func NewRuntime(realm, nodeInstance uint64, nodeAlias string, tr transport.Transport, metrics Metrics) *Runtime {
 	if metrics == nil {
 		metrics = NoopMetrics{}
 	}
 	r := &Runtime{
-		nodeID:     nodeID,
-		epoch:      randomEpochBase(),
+		realm:      realm,
+		node:       nodeInstance,
+		nodeAlias:  nodeAlias,
 		tr:         tr,
 		metrics:    metrics,
 		local:      make(map[ActorID]LocalEntry),
-		pending:    make(map[uint64]*pendingCall),
+		system:     make(map[ActorID]LocalEntry),
+		pending:    make(map[string]*pendingCall),
 		monitors:   make(map[MonitorRef]monitorEntry),
 		byTarget:   make(map[ActorID]map[MonitorRef]struct{}),
 		byObserver: make(map[ActorID]map[MonitorRef]struct{}),
 	}
+	r.nextID.Store(uint64(SystemDirectoryActorID))
 	if tr != nil {
-		tr.SetCallbacks(transport.Callbacks{
-			OnEnvelope: r.handleEnvelope,
-			OnControl:  r.handleControl,
-			OnPeerUp:   r.handlePeerUp,
-			OnPeerDown: r.handlePeerDown,
-		})
+		tr.SetCallbacks(transport.Callbacks{OnEnvelope: r.handleEnvelope})
+		_ = tr.Subscribe(r.actorAddress(SystemReplyActorID))
 	}
 	return r
 }
 
-func randomEpochBase() uint64 {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return (uint64(time.Now().UnixNano()) << 16) | 1
-	}
-	v := binary.BigEndian.Uint64(b[:])
-	// Keep the value positive and far from zero so fresh processes never
-	// reuse the low Epochs of a previous incarnation.
-	return (v & ((1 << 62) - 1)) | (1 << 61)
-}
-
-func (r *Runtime) NodeID() string { return r.nodeID }
-
-// Epoch returns this node process incarnation (the Erlang-like creation).
-func (r *Runtime) Epoch() uint64 { return r.epoch }
+func (r *Runtime) Realm() uint64        { return r.realm }
+func (r *Runtime) NodeInstance() uint64 { return r.node }
+func (r *Runtime) NodeID() string       { return r.nodeAlias }
+func (r *Runtime) Epoch() uint64        { return r.node } // compatibility alias for node instance
 
 // NextActorID allocates the next never-reused numeric mailbox ID.
 func (r *Runtime) NextActorID() ActorID {
 	return ActorID(r.nextID.Add(1))
 }
 
-// SetNameRegistry installs the special registry service. It must be called
-// before transport callbacks or actors start using names.
 func (r *Runtime) SetNameRegistry(nr NameRegistry) { r.names = nr }
-
-func (r *Runtime) HasNameRegistry() bool { return r.names != nil }
+func (r *Runtime) HasNameRegistry() bool           { return r.names != nil }
 
 func (r *Runtime) ResolveName(name string) (ActorRef, bool) {
 	if r.names == nil {
@@ -150,27 +133,93 @@ func (r *Runtime) NamesChanged() <-chan struct{} {
 	return r.names.Changed()
 }
 
-// NameTarget returns a target that resolves a well-known name at send time.
-func (r *Runtime) NameTarget(name string) Target {
-	return nameTarget{rt: r, name: name}
+// NameTarget returns a target that resolves a local well-known name at send.
+func (r *Runtime) NameTarget(name string) Target { return nameTarget{rt: r, name: name} }
+
+// RemoteNameTarget returns a node-qualified name target. Resolution asks the
+// owner node's local registry on demand; nothing is replicated or cached.
+func (r *Runtime) RemoteNameTarget(nodeAlias, name string) Target {
+	return remoteNameTarget{rt: r, nodeAlias: nodeAlias, name: name}
 }
 
 // Target wraps an immutable ActorRef as a send target.
-func (r *Runtime) Target(ref ActorRef) Target {
-	return fixedTarget{rt: r, ref: ref}
-}
+func (r *Runtime) Target(ref ActorRef) Target { return fixedTarget{rt: r, ref: ref} }
 
-// LocalRef builds the immutable reference for a local actor incarnation.
 func (r *Runtime) LocalRef(id ActorID) ActorRef {
-	return ActorRef{NodeID: r.nodeID, Epoch: r.epoch, ActorID: id}
+	return ActorRef{Realm: r.realm, Node: r.node, ActorID: id}
 }
 
-// NewMailbox creates a mailbox whose depth deltas feed the low-cardinality
-// actor_type gauge.
-func (r *Runtime) NewMailbox(actorType string, epoch uint64) *Mailbox {
+// SystemRef returns a realm-level system mailbox address (node instance 0).
+func (r *Runtime) SystemRef(id ActorID) ActorRef {
+	return ActorRef{Realm: r.realm, Node: 0, ActorID: id}
+}
+
+// RegisterSystemLocal hosts a realm-level system actor at (realm, 0, actorID).
+// Only one runtime per realm may own a given system ActorID.
+func (r *Runtime) RegisterSystemLocal(actorID ActorID, name, actorType string, mb *Mailbox) {
+	names := make(map[string]struct{})
+	if name != "" {
+		names[name] = struct{}{}
+	}
+	e := LocalEntry{ActorID: actorID, Names: names, ActorType: actorType, State: StateRunning, Mailbox: mb}
+	r.localMu.Lock()
+	r.system[actorID] = e
+	r.localMu.Unlock()
+	ref := r.SystemRef(actorID)
+	if r.tr != nil {
+		_ = r.tr.Subscribe(refToProto(ref))
+	}
+	if name != "" && r.names != nil {
+		r.names.BindLocal(name, ref, actorType)
+	}
+}
+
+func (r *Runtime) RemoveSystemLocal(actorID ActorID) {
+	r.localMu.Lock()
+	e, ok := r.system[actorID]
+	if ok {
+		delete(r.system, actorID)
+	}
+	r.localMu.Unlock()
+	if !ok {
+		return
+	}
+	ref := r.SystemRef(actorID)
+	if r.names != nil {
+		for name := range e.Names {
+			r.names.UnbindLocal(name, ref)
+		}
+	}
+	if r.tr != nil {
+		r.tr.Unsubscribe(refToProto(ref))
+	}
+}
+
+func (r *Runtime) LookupSystemLocal(id ActorID) (LocalEntry, bool) {
+	r.localMu.RLock()
+	e, ok := r.system[id]
+	r.localMu.RUnlock()
+	return e, ok
+}
+
+// SystemDirectoryRef returns the well-known discovery directory mailbox of a
+// realm: (realm, 0, SystemDirectoryActorID).
+func SystemDirectoryRef(realm uint64) ActorRef {
+	return ActorRef{Realm: realm, Node: 0, ActorID: SystemDirectoryActorID}
+}
+
+func (r *Runtime) localAddress(id ActorID) *envelopepb.ActorAddress {
+	return &envelopepb.ActorAddress{Realm: r.realm, Node: r.node, Actor: uint64(id)}
+}
+
+func (r *Runtime) actorAddress(id ActorID) *envelopepb.ActorAddress { return r.localAddress(id) }
+
+// NewMailbox creates an unbounded mailbox whose depth deltas feed the
+// low-cardinality actor_type gauge.
+func (r *Runtime) NewMailbox(actorType string, _ uint64) *Mailbox {
 	metrics := r.metrics
-	nodeID := r.nodeID
-	return NewMailbox(epoch, func(delta int) {
+	nodeID := r.nodeAlias
+	return NewMailbox(r.node, func(delta int) {
 		metrics.MailboxDepthChanged(nodeID, actorType, delta)
 	})
 }
@@ -182,18 +231,23 @@ func (r *Runtime) LookupLocal(id ActorID) (LocalEntry, bool) {
 	return e, ok
 }
 
-// RegisterLocal publishes a new local incarnation before it initializes.
-// The numeric ActorID is the identity; name is only a well-known alias.
+// RegisterLocal publishes a local incarnation and subscribes its numeric
+// mailbox channel on the Redis realm.
 func (r *Runtime) RegisterLocal(actorID ActorID, name, actorType string, mb *Mailbox, state State) {
-	e := LocalEntry{ActorID: actorID, Name: name, ActorType: actorType, State: state, Mailbox: mb}
+	names := make(map[string]struct{})
+	if name != "" {
+		names[name] = struct{}{}
+	}
+	e := LocalEntry{ActorID: actorID, Names: names, ActorType: actorType, State: state, Mailbox: mb}
 	r.localMu.Lock()
-	r.local[e.ActorID] = e
+	r.local[actorID] = e
 	r.localMu.Unlock()
-	r.broadcastRegister(e)
+	if r.tr != nil {
+		_ = r.tr.Subscribe(r.localAddress(actorID))
+	}
 }
 
-// SetLocalState changes the published state. Entering running binds the
-// well-known name; leaving running unbinds it before peers are notified.
+// SetLocalState changes the published state and binds/unbinds the local name.
 func (r *Runtime) SetLocalState(actorID ActorID, state State) bool {
 	r.localMu.Lock()
 	e, ok := r.local[actorID]
@@ -204,26 +258,79 @@ func (r *Runtime) SetLocalState(actorID ActorID, state State) bool {
 	prev := e.State
 	e.State = state
 	r.local[actorID] = e
+	names := make([]string, 0, len(e.Names))
+	for name := range e.Names {
+		names = append(names, name)
+	}
 	r.localMu.Unlock()
 
 	ref := r.LocalRef(actorID)
 	switch {
 	case state == StateRunning && prev != StateRunning:
-		if e.Name != "" && r.names != nil {
-			r.names.BindLocal(e.Name, ref, e.ActorType)
+		if r.names != nil {
+			for _, name := range names {
+				r.names.BindLocal(name, ref, e.ActorType)
+			}
 		}
 	case state != StateRunning && prev == StateRunning:
-		if e.Name != "" && r.names != nil {
-			r.names.UnbindLocal(e.Name, ref)
+		if r.names != nil {
+			for _, name := range names {
+				r.names.UnbindLocal(name, ref)
+			}
 		}
 	}
-	r.broadcastRegister(e)
 	return true
 }
 
-// RemoveLocal removes an incarnation, unbinds its well-known name and
-// announces ActorDown. Messages already addressed to the old numeric ActorID
-// find no directory entry.
+// BindName registers an additional well-known name for a local actor. The
+// registry supports any number of names pointing to the same mailbox.
+func (r *Runtime) BindName(actorID ActorID, name string) bool {
+	if name == "" {
+		return false
+	}
+	r.localMu.Lock()
+	e, ok := r.local[actorID]
+	if !ok {
+		r.localMu.Unlock()
+		return false
+	}
+	if e.Names == nil {
+		e.Names = make(map[string]struct{})
+	}
+	e.Names[name] = struct{}{}
+	r.local[actorID] = e
+	running := e.State == StateRunning
+	actorType := e.ActorType
+	r.localMu.Unlock()
+	if running && r.names != nil {
+		r.names.BindLocal(name, r.LocalRef(actorID), actorType)
+	}
+	return true
+}
+
+// UnbindName removes one well-known name from a local actor.
+func (r *Runtime) UnbindName(actorID ActorID, name string) bool {
+	r.localMu.Lock()
+	e, ok := r.local[actorID]
+	if !ok {
+		r.localMu.Unlock()
+		return false
+	}
+	if _, exists := e.Names[name]; !exists {
+		r.localMu.Unlock()
+		return false
+	}
+	delete(e.Names, name)
+	r.local[actorID] = e
+	r.localMu.Unlock()
+	if r.names != nil {
+		r.names.UnbindLocal(name, r.LocalRef(actorID))
+	}
+	return true
+}
+
+// RemoveLocal removes an incarnation, unsubscribes its mailbox channel,
+// unbinds its local name, and notifies local monitors.
 func (r *Runtime) RemoveLocal(actorID ActorID, reason string) (LocalEntry, bool) {
 	r.localMu.Lock()
 	e, ok := r.local[actorID]
@@ -235,20 +342,13 @@ func (r *Runtime) RemoveLocal(actorID ActorID, reason string) (LocalEntry, bool)
 		return LocalEntry{}, false
 	}
 	ref := r.LocalRef(actorID)
-	if e.Name != "" && r.names != nil {
-		r.names.UnbindLocal(e.Name, ref)
+	if r.names != nil {
+		for name := range e.Names {
+			r.names.UnbindLocal(name, ref)
+		}
 	}
 	if r.tr != nil {
-		r.tr.BroadcastControl(&envelopepb.ControlMessage{Kind: &envelopepb.ControlMessage_ActorDown{
-			ActorDown: &envelopepb.ActorDown{
-				ActorId:   uint64(e.ActorID),
-				ActorType: e.ActorType,
-				NodeId:    r.nodeID,
-				Epoch:     r.epoch,
-				Reason:    reason,
-				Name:      e.Name,
-			},
-		}})
+		r.tr.Unsubscribe(r.localAddress(actorID))
 	}
 	for _, notification := range r.detachMonitors(actorID, ref, reason) {
 		r.deliverMonitorDown(notification.observer, notification.down)
@@ -256,121 +356,15 @@ func (r *Runtime) RemoveLocal(actorID ActorID, reason string) (LocalEntry, bool)
 	return e, true
 }
 
-func (r *Runtime) broadcastRegister(e LocalEntry) {
-	if r.tr == nil {
-		return
-	}
-	r.tr.BroadcastControl(&envelopepb.ControlMessage{Kind: &envelopepb.ControlMessage_ActorRegister{
-		ActorRegister: &envelopepb.ActorRegister{
-			ActorId:   uint64(e.ActorID),
-			ActorType: e.ActorType,
-			NodeId:    r.nodeID,
-			Epoch:     r.epoch,
-			State:     string(e.State),
-			Name:      e.Name,
-		},
-	}})
-}
-
-func (r *Runtime) localEntries() []LocalEntry {
-	r.localMu.RLock()
-	out := make([]LocalEntry, 0, len(r.local))
-	for _, e := range r.local {
-		out = append(out, e)
-	}
-	r.localMu.RUnlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].ActorID < out[j].ActorID })
-	return out
-}
-
-func (r *Runtime) handlePeerUp(peer string) {
-	if r.names != nil {
-		r.names.ClearNode(peer)
-	}
-	if r.tr == nil {
-		return
-	}
-	for _, e := range r.localEntries() {
-		r.tr.SendControl(peer, registerControl(e, r.nodeID, r.epoch))
-	}
-}
-
-func (r *Runtime) handlePeerDown(peer string) {
-	if r.names != nil {
-		r.names.ClearNode(peer)
-	}
-	r.peerDownMu.RLock()
-	hooks := append([]func(string){}, r.peerDownHooks...)
-	r.peerDownMu.RUnlock()
-	for _, hook := range hooks {
-		hook(peer)
-	}
-}
-
-// AddPeerDownHook registers a callback invoked after a peer session is lost.
-// It is used by system actors (for example the Tower) to drop remote
-// observers; normal actors should use monitors instead.
-func (r *Runtime) AddPeerDownHook(fn func(nodeID string)) {
-	if fn == nil {
-		return
-	}
-	r.peerDownMu.Lock()
-	r.peerDownHooks = append(r.peerDownHooks, fn)
-	r.peerDownMu.Unlock()
-}
-
-func registerControl(e LocalEntry, nodeID string, epoch uint64) *envelopepb.ControlMessage {
-	return &envelopepb.ControlMessage{Kind: &envelopepb.ControlMessage_ActorRegister{
-		ActorRegister: &envelopepb.ActorRegister{
-			ActorId:   uint64(e.ActorID),
-			ActorType: e.ActorType,
-			NodeId:    nodeID,
-			Epoch:     epoch,
-			State:     string(e.State),
-			Name:      e.Name,
-		},
-	}}
-}
-
-func (r *Runtime) handleControl(peer string, msg *envelopepb.ControlMessage) {
-	if msg == nil || peer == r.nodeID {
-		return
-	}
-	switch kind := msg.Kind.(type) {
-	case *envelopepb.ControlMessage_ActorRegister:
-		reg := kind.ActorRegister
-		if reg == nil || reg.NodeId != peer || reg.Name == "" || r.names == nil {
-			return
-		}
-		state, ok := parseState(reg.State)
-		if !ok {
-			return
-		}
-		ref := ActorRef{NodeID: peer, Epoch: reg.Epoch, ActorID: ActorID(reg.ActorId)}
-		if state == StateRunning {
-			r.names.BindRemote(reg.Name, ref, reg.ActorType)
-		} else {
-			// starting/crashed registrations do not own the name; draining
-			// releases it immediately so new lookups do not target it.
-			r.names.UnbindRemote(reg.Name, ref)
-		}
-	case *envelopepb.ControlMessage_ActorDown:
-		down := kind.ActorDown
-		if down == nil || down.Name == "" || (down.NodeId != "" && down.NodeId != peer) || r.names == nil {
-			return
-		}
-		ref := ActorRef{NodeID: peer, Epoch: down.Epoch, ActorID: ActorID(down.ActorId)}
-		r.names.UnbindRemote(down.Name, ref)
-	case *envelopepb.ControlMessage_Heartbeat:
-		// Receiving any frame proves liveness; the QUIC idle timeout and
-		// connection context handle actual failure detection.
-	}
-}
-
 // Tell is fire-and-forget: it returns no status and never waits for the
-// consumer, mailbox space, or the network. A name target is resolved to an
-// immutable ActorRef first; a missing or stale target drops the message.
+// consumer, mailbox space, or Redis.
 func Tell(target Target, msg proto.Message) {
+	TellFrom(0, target, msg)
+}
+
+// TellFrom is Tell with an explicit sender ActorID so the transport can assign
+// the envelope to the directed actor-pair publish queue.
+func TellFrom(sender ActorID, target Target, msg proto.Message) {
 	if target == nil || msg == nil {
 		return
 	}
@@ -382,10 +376,37 @@ func Tell(target Target, msg proto.Message) {
 	if !ok {
 		return
 	}
-	rt.dispatchRef(ref, msg, deliveryMeta{})
+	rt.dispatchRef(ref, msg, deliveryMeta{sender: sender})
 }
 
-// Ask resolves target and waits for an application reply or for ctx to end.
+// TellAs is Tell with a complete sender ActorRef (used by realm system actors
+// whose address is in the node-instance-0 namespace).
+func TellAs(sender ActorRef, target Target, msg proto.Message) {
+	if target == nil || msg == nil || sender.IsZero() {
+		return
+	}
+	rt := target.runtime()
+	if rt == nil {
+		return
+	}
+	ref, ok := target.Resolve()
+	if !ok {
+		return
+	}
+	rt.dispatchRef(ref, msg, deliveryMeta{senderRef: sender})
+}
+
+// InternRoute asks the transport to add a remote realm Redis URL to its
+// append-only route table.
+func (r *Runtime) InternRoute(rawURL string) error {
+	if r.tr == nil {
+		return fmt.Errorf("actor: no transport")
+	}
+	return r.tr.InternRoute(rawURL)
+}
+
+// Ask sends a request and waits for an application response or ctx timeout.
+// Replies go to this node's reply inbox and are matched by correlation ID.
 func Ask(ctx context.Context, target Target, msg proto.Message) (proto.Message, error) {
 	if target == nil {
 		return nil, fmt.Errorf("actor: nil target")
@@ -398,21 +419,22 @@ func Ask(ctx context.Context, target Target, msg proto.Message) (proto.Message, 
 	if !ok {
 		return nil, fmt.Errorf("actor: name not bound")
 	}
-	token := newReplyID()
 	corr := newID("")
-	call := &pendingCall{correlationID: corr, ch: make(chan askResult, 1)}
-
+	if corr == "" {
+		return nil, fmt.Errorf("actor: could not generate correlation id")
+	}
+	call := &pendingCall{ch: make(chan askResult, 1)}
 	rt.pendingMu.Lock()
-	rt.pending[token] = call
+	rt.pending[corr] = call
 	rt.pendingMu.Unlock()
-	defer rt.removePending(token)
+	defer rt.removePending(corr)
 
+	replyTo := ActorRef{Realm: rt.realm, Node: rt.node, ActorID: SystemReplyActorID}
 	rt.dispatchRef(ref, msg, deliveryMeta{
 		sender:        SenderFromContext(ctx),
 		correlationID: corr,
-		replyTo:       ActorID(token),
+		replyTo:       replyTo,
 	})
-
 	select {
 	case res := <-call.ch:
 		return res.msg, res.err
@@ -421,9 +443,9 @@ func Ask(ctx context.Context, target Target, msg proto.Message) (proto.Message, 
 	}
 }
 
-func (r *Runtime) removePending(token uint64) {
+func (r *Runtime) removePending(corr string) {
 	r.pendingMu.Lock()
-	delete(r.pending, token)
+	delete(r.pending, corr)
 	r.pendingMu.Unlock()
 }
 
@@ -432,29 +454,32 @@ func (r *Runtime) dispatchRef(ref ActorRef, msg proto.Message, meta deliveryMeta
 	if msgType == "" {
 		return
 	}
-
-	if ref.NodeID == r.nodeID {
-		if ref.Epoch != r.epoch {
-			return
+	if ref.Realm == r.realm && (ref.Node == r.node || ref.Node == 0) {
+		var entry LocalEntry
+		var ok bool
+		if ref.Node == 0 {
+			entry, ok = r.LookupSystemLocal(ref.ActorID)
+		} else {
+			entry, ok = r.LookupLocal(ref.ActorID)
 		}
-		entry, ok := r.LookupLocal(ref.ActorID)
 		if !ok {
 			return
 		}
+		sender := meta.senderRef
+		if sender.IsZero() && meta.sender != 0 {
+			sender = r.LocalRef(meta.sender)
+		}
 		entry.deliver(&Message{
-			TargetActorID: ref.ActorID,
-			TargetEpoch:   ref.Epoch,
+			Target:        ref,
 			Type:          msgType,
 			Payload:       msg,
-			SenderID:      meta.sender,
+			Sender:        sender,
 			CorrelationID: meta.correlationID,
 			ReplyTo:       meta.replyTo,
-			ReplyNode:     r.nodeID,
 		})
-		r.metrics.TransportSent(r.nodeID, transport.ModeInMemory)
+		r.metrics.TransportSent(r.nodeAlias, transport.ModeInMemory)
 		return
 	}
-
 	if r.tr == nil {
 		return
 	}
@@ -463,47 +488,74 @@ func (r *Runtime) dispatchRef(ref ActorRef, msg proto.Message, meta deliveryMeta
 		return
 	}
 	env := &envelopepb.Envelope{
-		TargetActorId:  uint64(ref.ActorID),
-		TargetEpoch:    ref.Epoch,
-		SenderActorId:  uint64(meta.sender),
-		MsgType:        msgType,
-		Payload:        payload,
-		CorrelationId:  meta.correlationID,
-		ReplyToActorId: uint64(meta.replyTo),
+		Target:        refToProto(ref),
+		MsgType:       msgType,
+		Payload:       payload,
+		CorrelationId: meta.correlationID,
 	}
-	if r.tr.Send(ref.NodeID, env) {
-		r.metrics.TransportSent(r.nodeID, r.tr.Mode())
+	if !meta.senderRef.IsZero() {
+		env.Sender = refToProto(meta.senderRef)
+	} else if meta.sender != 0 {
+		env.Sender = refToProto(r.LocalRef(meta.sender))
+	}
+	if !meta.replyTo.IsZero() {
+		env.ReplyTo = refToProto(meta.replyTo)
+	}
+	if r.tr.Send(env) {
+		r.metrics.TransportSent(r.nodeAlias, r.tr.Mode())
 	}
 }
 
-func (r *Runtime) handleEnvelope(peer string, env *envelopepb.Envelope) {
+func refToProto(ref ActorRef) *envelopepb.ActorAddress {
+	if ref.IsZero() {
+		return nil
+	}
+	return &envelopepb.ActorAddress{Realm: ref.Realm, Node: ref.Node, Actor: uint64(ref.ActorID)}
+}
+
+func refFromProto(a *envelopepb.ActorAddress) ActorRef {
+	if a == nil {
+		return ActorRef{}
+	}
+	return ActorRef{Realm: a.GetRealm(), Node: a.GetNode(), ActorID: ActorID(a.GetActor())}
+}
+
+func (r *Runtime) handleEnvelope(env *envelopepb.Envelope) {
 	if env == nil {
 		return
 	}
-	if env.TargetActorId&replyBit != 0 {
+	target := refFromProto(env.GetTarget())
+	if target.Realm != r.realm {
+		return
+	}
+	if target.Node == r.node && target.ActorID == SystemReplyActorID {
 		r.deliverReply(env, nil)
 		return
 	}
-	if env.TargetEpoch != r.epoch {
+	var entry LocalEntry
+	var ok bool
+	switch target.Node {
+	case r.node:
+		entry, ok = r.LookupLocal(target.ActorID)
+	case 0:
+		entry, ok = r.LookupSystemLocal(target.ActorID)
+	default:
 		return
 	}
-	entry, ok := r.LookupLocal(ActorID(env.TargetActorId))
 	if !ok {
 		return
 	}
-	raw, err := decodePayload(env.MsgType, env.Payload)
+	raw, err := decodePayload(env.GetMsgType(), env.GetPayload())
 	if err != nil {
 		return
 	}
 	entry.deliver(&Message{
-		TargetActorID: ActorID(env.TargetActorId),
-		TargetEpoch:   env.TargetEpoch,
-		Type:          env.MsgType,
+		Target:        target,
+		Type:          env.GetMsgType(),
 		Payload:       raw,
-		SenderID:      ActorID(env.SenderActorId),
-		CorrelationID: env.CorrelationId,
-		ReplyTo:       ActorID(env.ReplyToActorId),
-		ReplyNode:     peer,
+		Sender:        refFromProto(env.GetSender()),
+		CorrelationID: env.GetCorrelationId(),
+		ReplyTo:       refFromProto(env.GetReplyTo()),
 	})
 }
 
@@ -519,10 +571,11 @@ func decodePayload(msgType string, payload []byte) (proto.Message, error) {
 	return msg, nil
 }
 
-// SendReply routes a handler response back to the Ask caller. The response is
-// an ordinary message; it carries no transport acknowledgement.
+// SendReply routes a handler response to the request's reply address. A local
+// reply inbox resolves the pending Ask directly; a remote reply is published
+// as an ordinary envelope.
 func (r *Runtime) SendReply(req *Message, resp proto.Message) {
-	if req == nil || resp == nil || req.CorrelationID == "" || req.ReplyTo == 0 || req.ReplyNode == "" {
+	if req == nil || resp == nil || req.CorrelationID == "" || req.ReplyTo.IsZero() {
 		return
 	}
 	msgType := string(proto.MessageName(resp))
@@ -530,13 +583,12 @@ func (r *Runtime) SendReply(req *Message, resp proto.Message) {
 		return
 	}
 	env := &envelopepb.Envelope{
-		TargetActorId: uint64(req.ReplyTo),
-		TargetEpoch:   0,
-		SenderActorId: uint64(req.TargetActorID),
+		Target:        refToProto(req.ReplyTo),
+		Sender:        refToProto(req.Target),
 		MsgType:       msgType,
 		CorrelationId: req.CorrelationID,
 	}
-	if req.ReplyNode == r.nodeID {
+	if req.ReplyTo.Realm == r.realm && req.ReplyTo.Node == r.node && req.ReplyTo.ActorID == SystemReplyActorID {
 		r.deliverReply(env, resp)
 		return
 	}
@@ -548,28 +600,23 @@ func (r *Runtime) SendReply(req *Message, resp proto.Message) {
 		return
 	}
 	env.Payload = payload
-	r.tr.Send(req.ReplyNode, env)
+	r.tr.Send(env)
 }
 
 func (r *Runtime) deliverReply(env *envelopepb.Envelope, decoded proto.Message) {
-	token := env.TargetActorId
+	corr := env.GetCorrelationId()
 	r.pendingMu.Lock()
-	call, ok := r.pending[token]
+	call, ok := r.pending[corr]
 	if ok {
-		if call.correlationID != env.CorrelationId {
-			ok = false
-		} else {
-			delete(r.pending, token)
-		}
+		delete(r.pending, corr)
 	}
 	r.pendingMu.Unlock()
 	if !ok {
 		return
 	}
-
 	if decoded == nil {
 		var err error
-		decoded, err = decodePayload(env.MsgType, env.Payload)
+		decoded, err = decodePayload(env.GetMsgType(), env.GetPayload())
 		if err != nil {
 			call.ch <- askResult{err: err}
 			return
@@ -578,18 +625,100 @@ func (r *Runtime) deliverReply(env *envelopepb.Envelope, decoded proto.Message) 
 	call.ch <- askResult{msg: decoded}
 }
 
-var idCounter atomic.Uint64
-
-func newReplyID() uint64 {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err == nil {
-		v := binary.BigEndian.Uint64(b[:]) | replyBit
-		if v != 0 {
-			return v
+// WaitLocalName waits until a name is bound in this node's local registry.
+func (r *Runtime) WaitLocalName(ctx context.Context, name string) error {
+	for {
+		changed := r.NamesChanged()
+		if _, ok := r.ResolveName(name); ok {
+			return nil
+		}
+		if changed == nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(20 * time.Millisecond):
+			}
+			continue
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
-	return replyBit | (uint64(time.Now().UnixNano())<<1 | idCounter.Add(1)&1)
 }
+
+func (r *Runtime) lookupRemoteName(ctx context.Context, nodeAlias, name string) (ActorRef, error) {
+	if r.tr == nil {
+		return ActorRef{}, fmt.Errorf("actor: no transport for remote lookup")
+	}
+	nodeRealm, nodeInstance, err := r.tr.ResolveNode(ctx, nodeAlias)
+	if err != nil {
+		return ActorRef{}, err
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
+	defer cancel()
+	registryRef := ActorRef{Realm: nodeRealm, Node: nodeInstance, ActorID: SystemRegistryActorID}
+	msg, err := Ask(lookupCtx, r.Target(registryRef), &registrypb.LookupNameRequest{Name: name})
+	if err != nil {
+		return ActorRef{}, err
+	}
+	resp, ok := msg.(*registrypb.LookupNameResponse)
+	if !ok {
+		return ActorRef{}, fmt.Errorf("actor: unexpected lookup response %T", msg)
+	}
+	if !resp.GetFound() || resp.GetRealm() != nodeRealm || resp.GetNode() != nodeInstance || resp.GetActor() == 0 {
+		return ActorRef{}, fmt.Errorf("actor: name %q not found on node %s", name, nodeAlias)
+	}
+	return ActorRef{Realm: resp.GetRealm(), Node: resp.GetNode(), ActorID: ActorID(resp.GetActor())}, nil
+}
+
+// WaitRemoteName repeatedly asks the owner node's registry until the name is
+// found or ctx ends.
+func (r *Runtime) WaitRemoteName(ctx context.Context, nodeAlias, name string) error {
+	for {
+		attemptCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		_, err := r.lookupRemoteName(attemptCtx, nodeAlias, name)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// ResolveTarget resolves a target for one send. Local names and fixed refs
+// resolve immediately; remote names perform a direct registry lookup on the
+// owner node. The returned target is fixed and bound to the same runtime.
+func ResolveTarget(ctx context.Context, target Target) (Target, bool) {
+	if target == nil {
+		return nil, false
+	}
+	rt := target.runtime()
+	if rt == nil {
+		return nil, false
+	}
+	if rc, ok := target.(interface {
+		resolveContext(context.Context) (ActorRef, bool)
+	}); ok {
+		ref, ok := rc.resolveContext(ctx)
+		if !ok {
+			return nil, false
+		}
+		return fixedTarget{rt: rt, ref: ref}, true
+	}
+	ref, ok := target.Resolve()
+	if !ok {
+		return nil, false
+	}
+	return fixedTarget{rt: rt, ref: ref}, true
+}
+
+var idCounter atomic.Uint64
 
 func newID(prefix string) string {
 	var b [16]byte

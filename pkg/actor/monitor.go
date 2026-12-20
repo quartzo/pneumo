@@ -117,10 +117,9 @@ func (r *Runtime) deliverMonitorDown(observer ActorID, down *MonitorDown) {
 		return
 	}
 	entry.deliver(&Message{
-		TargetActorID: observer,
-		TargetEpoch:   r.epoch,
-		Type:          MonitorDownType,
-		Payload:       down,
-		SenderID:      down.Target.ActorID,
+		Target:  ActorRef{Realm: r.realm, Node: r.node, ActorID: observer},
+		Type:    MonitorDownType,
+		Payload: down,
+		Sender:  down.Target,
 	})
 }

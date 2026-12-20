@@ -6,24 +6,23 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sync"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
 	"pneumo/pkg/actor"
 	towerpb "pneumo/pkg/pb/tower"
-	"pneumo/pkg/registry"
 	"pneumo/pkg/transport"
 )
 
-// The CLI is a temporary actor node. It uses the same QUIC actor transport as
-// every other node, resolves the Tower actor through the ordinary replicated
-// name registry ("__tower"), and receives responses/events in its own mailbox.
-// There is no dedicated Tower endpoint, session gateway or RPC framing.
+// The CLI is a temporary actor node in the same Redis realm. It has its own
+// numeric mailbox identity, subscribes to its observer mailbox and reply
+// inbox through the Redis transport, and resolves node aliases and the Tower
+// actor on demand through the owner node's local registry.
 
 type clientNode struct {
 	rt              *actor.Runtime
-	tr              *transport.QUIC
-	names           *registry.Service
+	tr              *transport.Redis
 	mailbox         *actor.Mailbox
 	observerRef     actor.ActorRef
 	loopCancel      context.CancelFunc
@@ -32,25 +31,26 @@ type clientNode struct {
 	closeOnce       sync.Once
 }
 
-func newClientNode(ctx context.Context, addr string, onMessage func(*actor.Message)) (*clientNode, error) {
-	nodeID, err := randomNodeID()
+func newClientNode(redisURL string, onMessage func(*actor.Message)) (*clientNode, error) {
+	realm, err := transport.DefaultRedisRealm(redisURL)
 	if err != nil {
 		return nil, err
 	}
-	tr, err := transport.NewQUIC(transport.QUICConfig{NodeID: nodeID})
+	nodeInstance := transport.RandomNodeInstanceID()
+	tr, err := transport.NewRedis(transport.RedisConfig{
+		URL:          redisURL,
+		Realm:        realm,
+		NodeInstance: nodeInstance,
+	})
 	if err != nil {
 		return nil, err
 	}
-	rt := actor.NewRuntime(nodeID, tr, actor.NoopMetrics{})
-	names := registry.NewService()
-	rt.SetNameRegistry(names)
-
-	transportCtx, cancelTransport := context.WithCancel(context.Background())
-	if err := tr.Start(transportCtx); err != nil {
-		names.Close()
-		cancelTransport()
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	if err := tr.Start(baseCtx); err != nil {
+		cancelBase()
 		return nil, err
 	}
+	rt := actor.NewRuntime(realm, nodeInstance, "cli", tr, actor.NoopMetrics{})
 
 	observerID := rt.NextActorID()
 	mb := rt.NewMailbox("observer", rt.Epoch())
@@ -62,7 +62,7 @@ func newClientNode(ctx context.Context, addr string, onMessage func(*actor.Messa
 	loop := &actor.Loop{
 		ActorID:   observerID,
 		ActorType: "observer",
-		NodeID:    nodeID,
+		NodeID:    "cli",
 		Mailbox:   mb,
 		Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) (proto.Message, error) {
 			onMessage(msg)
@@ -76,26 +76,15 @@ func newClientNode(ctx context.Context, addr string, onMessage func(*actor.Messa
 		_ = loop.Run(loopCtx)
 	}()
 
-	n := &clientNode{
+	return &clientNode{
 		rt:              rt,
 		tr:              tr,
-		names:           names,
 		mailbox:         mb,
 		observerRef:     obsRef,
 		loopCancel:      cancelLoop,
 		loopDone:        loopDone,
-		transportCancel: cancelTransport,
-	}
-
-	if _, err := tr.Dial(ctx, addr); err != nil {
-		n.close()
-		return nil, err
-	}
-	if err := waitForTower(ctx, rt); err != nil {
-		n.close()
-		return nil, err
-	}
-	return n, nil
+		transportCancel: cancelBase,
+	}, nil
 }
 
 func (n *clientNode) close() {
@@ -104,51 +93,62 @@ func (n *clientNode) close() {
 		n.loopCancel()
 		n.mailbox.Close()
 		<-n.loopDone
-		n.names.Close()
 		n.transportCancel()
 	})
 }
 
-func waitForTower(ctx context.Context, rt *actor.Runtime) error {
-	for {
-		changed := rt.NamesChanged()
-		if _, ok := rt.ResolveName(towerActorName); ok {
-			return nil
-		}
-		select {
-		case <-changed:
-		case <-ctx.Done():
-			return fmt.Errorf("tower: waiting for %s name: %w", towerActorName, ctx.Err())
-		}
+func (n *clientNode) resolveTower(ctx context.Context, nodeAlias string) (actor.Target, error) {
+	target, ok := actor.ResolveTarget(ctx, n.rt.RemoteNameTarget(nodeAlias, towerActorName))
+	if !ok {
+		return nil, fmt.Errorf("tower: could not resolve %s on node %s", towerActorName, nodeAlias)
 	}
-}
-
-func randomNodeID() (string, error) {
-	var b [12]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", fmt.Errorf("tower: generate ephemeral node id: %w", err)
-	}
-	return hex.EncodeToString(b[:]), nil
+	return target, nil
 }
 
 func newCorrelationID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return "0"
+		return fmt.Sprintf("%x", time.Now().UnixNano())
 	}
 	return hex.EncodeToString(b[:])
 }
 
-// GetTree sends a GetTreeRequest to the Tower system actor through the normal
-// actor transport, with this ephemeral node's observer ActorRef as reply_to,
-// then waits for the matching GetTreeResponse in its mailbox.
-func GetTree(ctx context.Context, addr string) (*towerpb.GetTreeResponse, error) {
-	if addr == "" {
-		addr = DefaultListenAddr
+// ListNodes returns the node alias -> node instance directory stored in Redis.
+func ListNodes(ctx context.Context, redisURL string) (map[string]uint64, error) {
+	if redisURL == "" {
+		redisURL = transport.DefaultRedisURL
+	}
+	realm, err := transport.DefaultRedisRealm(redisURL)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := transport.NewRedis(transport.RedisConfig{
+		URL:          redisURL,
+		Realm:        realm,
+		NodeInstance: transport.RandomNodeInstanceID(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := tr.Start(baseCtx); err != nil {
+		return nil, err
+	}
+	defer tr.Close()
+	return tr.ListNodes(ctx)
+}
+
+// GetTree asks the Tower actor on nodeAlias for its snapshot using ordinary
+// actor messages: GetTreeRequest carries this CLI node's observer ActorRef as
+// reply_to, and GetTreeResponse arrives in the observer mailbox.
+func GetTree(ctx context.Context, redisURL, nodeAlias string) (*towerpb.GetTreeResponse, error) {
+	if redisURL == "" {
+		redisURL = transport.DefaultRedisURL
 	}
 	correlationID := newCorrelationID()
 	responses := make(chan *towerpb.GetTreeResponse, 1)
-	node, err := newClientNode(ctx, addr, func(msg *actor.Message) {
+	node, err := newClientNode(redisURL, func(msg *actor.Message) {
 		if resp, ok := msg.Payload.(*towerpb.GetTreeResponse); ok && resp.GetCorrelationId() == correlationID {
 			select {
 			case responses <- resp:
@@ -161,15 +161,14 @@ func GetTree(ctx context.Context, addr string) (*towerpb.GetTreeResponse, error)
 	}
 	defer node.close()
 
-	towerRef, ok := node.rt.ResolveName(towerActorName)
-	if !ok {
-		return nil, fmt.Errorf("tower: %s name is not bound", towerActorName)
+	towerTarget, err := node.resolveTower(ctx, nodeAlias)
+	if err != nil {
+		return nil, err
 	}
-	req := &towerpb.GetTreeRequest{
+	actor.Tell(towerTarget, &towerpb.GetTreeRequest{
 		ReplyTo:       actorAddressFromRef(node.observerRef),
 		CorrelationId: correlationID,
-	}
-	actor.Tell(node.rt.Target(towerRef), req)
+	})
 	select {
 	case resp := <-responses:
 		return resp, nil
@@ -178,15 +177,14 @@ func GetTree(ctx context.Context, addr string) (*towerpb.GetTreeResponse, error)
 	}
 }
 
-// WatchEvents asks the Tower actor to send TowerEvents to this node's observer
-// mailbox. There is no subscription stream: the handler consumes ordinary
-// messages delivered to the mailbox until ctx ends or handler returns an error.
-func WatchEvents(ctx context.Context, addr string, handle func(*towerpb.TowerEvent) error) error {
-	if addr == "" {
-		addr = DefaultListenAddr
+// WatchEvents asks the Tower actor on nodeAlias to send TowerEvents to this
+// node's observer mailbox.
+func WatchEvents(ctx context.Context, redisURL, nodeAlias string, handle func(*towerpb.TowerEvent) error) error {
+	if redisURL == "" {
+		redisURL = transport.DefaultRedisURL
 	}
 	events := make(chan *towerpb.TowerEvent)
-	node, err := newClientNode(ctx, addr, func(msg *actor.Message) {
+	node, err := newClientNode(redisURL, func(msg *actor.Message) {
 		ev, ok := msg.Payload.(*towerpb.TowerEvent)
 		if !ok {
 			return
@@ -199,13 +197,18 @@ func WatchEvents(ctx context.Context, addr string, handle func(*towerpb.TowerEve
 	if err != nil {
 		return err
 	}
-	defer node.close()
-
-	towerRef, ok := node.rt.ResolveName(towerActorName)
-	if !ok {
-		return fmt.Errorf("tower: %s name is not bound", towerActorName)
+	towerTarget, err := node.resolveTower(ctx, nodeAlias)
+	if err != nil {
+		node.close()
+		return err
 	}
-	actor.Tell(node.rt.Target(towerRef), &towerpb.WatchEventsRequest{Observer: actorAddressFromRef(node.observerRef)})
+	defer func() {
+		actor.Tell(towerTarget, &towerpb.UnwatchEventsRequest{Observer: actorAddressFromRef(node.observerRef)})
+		time.Sleep(20 * time.Millisecond) // best-effort publish before closing
+		node.close()
+	}()
+
+	actor.Tell(towerTarget, &towerpb.WatchEventsRequest{Observer: actorAddressFromRef(node.observerRef)})
 	for {
 		select {
 		case ev := <-events:

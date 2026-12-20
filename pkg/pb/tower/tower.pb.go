@@ -23,9 +23,9 @@ const (
 
 type ActorAddress struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,2,opt,name=epoch,proto3" json:"epoch,omitempty"`
-	ActorId       uint64                 `protobuf:"varint,3,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
+	Realm         uint64                 `protobuf:"varint,1,opt,name=realm,proto3" json:"realm,omitempty"`
+	Node          uint64                 `protobuf:"varint,2,opt,name=node,proto3" json:"node,omitempty"`
+	Actor         uint64                 `protobuf:"varint,3,opt,name=actor,proto3" json:"actor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -60,23 +60,23 @@ func (*ActorAddress) Descriptor() ([]byte, []int) {
 	return file_tower_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *ActorAddress) GetNodeId() string {
+func (x *ActorAddress) GetRealm() uint64 {
 	if x != nil {
-		return x.NodeId
-	}
-	return ""
-}
-
-func (x *ActorAddress) GetEpoch() uint64 {
-	if x != nil {
-		return x.Epoch
+		return x.Realm
 	}
 	return 0
 }
 
-func (x *ActorAddress) GetActorId() uint64 {
+func (x *ActorAddress) GetNode() uint64 {
 	if x != nil {
-		return x.ActorId
+		return x.Node
+	}
+	return 0
+}
+
+func (x *ActorAddress) GetActor() uint64 {
+	if x != nil {
+		return x.Actor
 	}
 	return 0
 }
@@ -136,7 +136,7 @@ func (x *GetTreeRequest) GetCorrelationId() string {
 type GetTreeResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	CorrelationId string                 `protobuf:"bytes,1,opt,name=correlation_id,json=correlationId,proto3" json:"correlation_id,omitempty"`
-	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // operator-facing node alias
 	Actors        []*ActorNode           `protobuf:"bytes,3,rep,name=actors,proto3" json:"actors,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -282,19 +282,20 @@ func (x *UnwatchEventsRequest) GetObserver() *ActorAddress {
 }
 
 type ActorNode struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ActorId       uint64                 `protobuf:"varint,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`      // runtime identity, numeric and never reused in this boot
-	ActorName     string                 `protobuf:"bytes,2,opt,name=actor_name,json=actorName,proto3" json:"actor_name,omitempty"` // well-known name from configuration
-	ActorType     string                 `protobuf:"bytes,3,opt,name=actor_type,json=actorType,proto3" json:"actor_type,omitempty"`
-	NodeId        string                 `protobuf:"bytes,4,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,5,opt,name=epoch,proto3" json:"epoch,omitempty"` // node incarnation
-	State         string                 `protobuf:"bytes,6,opt,name=state,proto3" json:"state,omitempty"`
-	MailboxDepth  uint64                 `protobuf:"varint,7,opt,name=mailbox_depth,json=mailboxDepth,proto3" json:"mailbox_depth,omitempty"`
-	Restarts      uint64                 `protobuf:"varint,8,opt,name=restarts,proto3" json:"restarts,omitempty"`
-	SupervisorId  string                 `protobuf:"bytes,9,opt,name=supervisor_id,json=supervisorId,proto3" json:"supervisor_id,omitempty"`
-	ApplicationId string                 `protobuf:"bytes,10,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ApplicationId  string                 `protobuf:"bytes,1,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
+	ActorId        uint64                 `protobuf:"varint,2,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
+	ActorName      string                 `protobuf:"bytes,3,opt,name=actor_name,json=actorName,proto3" json:"actor_name,omitempty"`
+	ActorType      string                 `protobuf:"bytes,4,opt,name=actor_type,json=actorType,proto3" json:"actor_type,omitempty"`
+	NodeId         string                 `protobuf:"bytes,5,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`                            // operator-facing node alias
+	NodeInstanceId uint64                 `protobuf:"varint,6,opt,name=node_instance_id,json=nodeInstanceId,proto3" json:"node_instance_id,omitempty"` // numeric runtime instance
+	State          string                 `protobuf:"bytes,7,opt,name=state,proto3" json:"state,omitempty"`
+	MailboxDepth   uint64                 `protobuf:"varint,8,opt,name=mailbox_depth,json=mailboxDepth,proto3" json:"mailbox_depth,omitempty"`
+	Restarts       uint64                 `protobuf:"varint,9,opt,name=restarts,proto3" json:"restarts,omitempty"`
+	SupervisorId   string                 `protobuf:"bytes,10,opt,name=supervisor_id,json=supervisorId,proto3" json:"supervisor_id,omitempty"`
+	RealmId        uint64                 `protobuf:"varint,11,opt,name=realm_id,json=realmId,proto3" json:"realm_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ActorNode) Reset() {
@@ -327,6 +328,13 @@ func (*ActorNode) Descriptor() ([]byte, []int) {
 	return file_tower_proto_rawDescGZIP(), []int{5}
 }
 
+func (x *ActorNode) GetApplicationId() string {
+	if x != nil {
+		return x.ApplicationId
+	}
+	return ""
+}
+
 func (x *ActorNode) GetActorId() uint64 {
 	if x != nil {
 		return x.ActorId
@@ -355,9 +363,9 @@ func (x *ActorNode) GetNodeId() string {
 	return ""
 }
 
-func (x *ActorNode) GetEpoch() uint64 {
+func (x *ActorNode) GetNodeInstanceId() uint64 {
 	if x != nil {
-		return x.Epoch
+		return x.NodeInstanceId
 	}
 	return 0
 }
@@ -390,11 +398,11 @@ func (x *ActorNode) GetSupervisorId() string {
 	return ""
 }
 
-func (x *ActorNode) GetApplicationId() string {
+func (x *ActorNode) GetRealmId() uint64 {
 	if x != nil {
-		return x.ApplicationId
+		return x.RealmId
 	}
-	return ""
+	return 0
 }
 
 type TowerEvent struct {
@@ -496,15 +504,16 @@ func (*TowerEvent_ActorDown) isTowerEvent_Event() {}
 func (*TowerEvent_TransportMode) isTowerEvent_Event() {}
 
 type ActorStarted struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ApplicationId string                 `protobuf:"bytes,6,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
-	ActorId       uint64                 `protobuf:"varint,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
-	ActorName     string                 `protobuf:"bytes,2,opt,name=actor_name,json=actorName,proto3" json:"actor_name,omitempty"`
-	ActorType     string                 `protobuf:"bytes,3,opt,name=actor_type,json=actorType,proto3" json:"actor_type,omitempty"`
-	NodeId        string                 `protobuf:"bytes,4,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,5,opt,name=epoch,proto3" json:"epoch,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ApplicationId  string                 `protobuf:"bytes,1,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
+	ActorId        uint64                 `protobuf:"varint,2,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
+	ActorName      string                 `protobuf:"bytes,3,opt,name=actor_name,json=actorName,proto3" json:"actor_name,omitempty"`
+	ActorType      string                 `protobuf:"bytes,4,opt,name=actor_type,json=actorType,proto3" json:"actor_type,omitempty"`
+	NodeId         string                 `protobuf:"bytes,5,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	NodeInstanceId uint64                 `protobuf:"varint,6,opt,name=node_instance_id,json=nodeInstanceId,proto3" json:"node_instance_id,omitempty"`
+	RealmId        uint64                 `protobuf:"varint,7,opt,name=realm_id,json=realmId,proto3" json:"realm_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ActorStarted) Reset() {
@@ -572,24 +581,32 @@ func (x *ActorStarted) GetNodeId() string {
 	return ""
 }
 
-func (x *ActorStarted) GetEpoch() uint64 {
+func (x *ActorStarted) GetNodeInstanceId() uint64 {
 	if x != nil {
-		return x.Epoch
+		return x.NodeInstanceId
+	}
+	return 0
+}
+
+func (x *ActorStarted) GetRealmId() uint64 {
+	if x != nil {
+		return x.RealmId
 	}
 	return 0
 }
 
 type ActorDownEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ApplicationId string                 `protobuf:"bytes,7,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
-	ActorId       uint64                 `protobuf:"varint,1,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
-	ActorName     string                 `protobuf:"bytes,2,opt,name=actor_name,json=actorName,proto3" json:"actor_name,omitempty"`
-	ActorType     string                 `protobuf:"bytes,3,opt,name=actor_type,json=actorType,proto3" json:"actor_type,omitempty"`
-	NodeId        string                 `protobuf:"bytes,4,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	Epoch         uint64                 `protobuf:"varint,5,opt,name=epoch,proto3" json:"epoch,omitempty"`
-	Reason        string                 `protobuf:"bytes,6,opt,name=reason,proto3" json:"reason,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ApplicationId  string                 `protobuf:"bytes,1,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
+	ActorId        uint64                 `protobuf:"varint,2,opt,name=actor_id,json=actorId,proto3" json:"actor_id,omitempty"`
+	ActorName      string                 `protobuf:"bytes,3,opt,name=actor_name,json=actorName,proto3" json:"actor_name,omitempty"`
+	ActorType      string                 `protobuf:"bytes,4,opt,name=actor_type,json=actorType,proto3" json:"actor_type,omitempty"`
+	NodeId         string                 `protobuf:"bytes,5,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	NodeInstanceId uint64                 `protobuf:"varint,6,opt,name=node_instance_id,json=nodeInstanceId,proto3" json:"node_instance_id,omitempty"`
+	Reason         string                 `protobuf:"bytes,7,opt,name=reason,proto3" json:"reason,omitempty"`
+	RealmId        uint64                 `protobuf:"varint,8,opt,name=realm_id,json=realmId,proto3" json:"realm_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ActorDownEvent) Reset() {
@@ -657,9 +674,9 @@ func (x *ActorDownEvent) GetNodeId() string {
 	return ""
 }
 
-func (x *ActorDownEvent) GetEpoch() uint64 {
+func (x *ActorDownEvent) GetNodeInstanceId() uint64 {
 	if x != nil {
-		return x.Epoch
+		return x.NodeInstanceId
 	}
 	return 0
 }
@@ -669,6 +686,13 @@ func (x *ActorDownEvent) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *ActorDownEvent) GetRealmId() uint64 {
+	if x != nil {
+		return x.RealmId
+	}
+	return 0
 }
 
 type TransportMode struct {
@@ -727,11 +751,11 @@ var File_tower_proto protoreflect.FileDescriptor
 
 const file_tower_proto_rawDesc = "" +
 	"\n" +
-	"\vtower.proto\x12\x0fpneumo.tower.v1\"X\n" +
-	"\fActorAddress\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x14\n" +
-	"\x05epoch\x18\x02 \x01(\x04R\x05epoch\x12\x19\n" +
-	"\bactor_id\x18\x03 \x01(\x04R\aactorId\"q\n" +
+	"\vtower.proto\x12\x0fpneumo.tower.v1\"N\n" +
+	"\fActorAddress\x12\x14\n" +
+	"\x05realm\x18\x01 \x01(\x04R\x05realm\x12\x12\n" +
+	"\x04node\x18\x02 \x01(\x04R\x04node\x12\x14\n" +
+	"\x05actor\x18\x03 \x01(\x04R\x05actor\"q\n" +
 	"\x0eGetTreeRequest\x128\n" +
 	"\breply_to\x18\x01 \x01(\v2\x1d.pneumo.tower.v1.ActorAddressR\areplyTo\x12%\n" +
 	"\x0ecorrelation_id\x18\x02 \x01(\tR\rcorrelationId\"\x85\x01\n" +
@@ -742,47 +766,50 @@ const file_tower_proto_rawDesc = "" +
 	"\x12WatchEventsRequest\x129\n" +
 	"\bobserver\x18\x01 \x01(\v2\x1d.pneumo.tower.v1.ActorAddressR\bobserver\"Q\n" +
 	"\x14UnwatchEventsRequest\x129\n" +
-	"\bobserver\x18\x01 \x01(\v2\x1d.pneumo.tower.v1.ActorAddressR\bobserver\"\xb6\x02\n" +
-	"\tActorNode\x12\x19\n" +
-	"\bactor_id\x18\x01 \x01(\x04R\aactorId\x12\x1d\n" +
+	"\bobserver\x18\x01 \x01(\v2\x1d.pneumo.tower.v1.ActorAddressR\bobserver\"\xe5\x02\n" +
+	"\tActorNode\x12%\n" +
+	"\x0eapplication_id\x18\x01 \x01(\tR\rapplicationId\x12\x19\n" +
+	"\bactor_id\x18\x02 \x01(\x04R\aactorId\x12\x1d\n" +
 	"\n" +
-	"actor_name\x18\x02 \x01(\tR\tactorName\x12\x1d\n" +
+	"actor_name\x18\x03 \x01(\tR\tactorName\x12\x1d\n" +
 	"\n" +
-	"actor_type\x18\x03 \x01(\tR\tactorType\x12\x17\n" +
-	"\anode_id\x18\x04 \x01(\tR\x06nodeId\x12\x14\n" +
-	"\x05epoch\x18\x05 \x01(\x04R\x05epoch\x12\x14\n" +
-	"\x05state\x18\x06 \x01(\tR\x05state\x12#\n" +
-	"\rmailbox_depth\x18\a \x01(\x04R\fmailboxDepth\x12\x1a\n" +
-	"\brestarts\x18\b \x01(\x04R\brestarts\x12#\n" +
-	"\rsupervisor_id\x18\t \x01(\tR\fsupervisorId\x12%\n" +
-	"\x0eapplication_id\x18\n" +
-	" \x01(\tR\rapplicationId\"\xe6\x01\n" +
+	"actor_type\x18\x04 \x01(\tR\tactorType\x12\x17\n" +
+	"\anode_id\x18\x05 \x01(\tR\x06nodeId\x12(\n" +
+	"\x10node_instance_id\x18\x06 \x01(\x04R\x0enodeInstanceId\x12\x14\n" +
+	"\x05state\x18\a \x01(\tR\x05state\x12#\n" +
+	"\rmailbox_depth\x18\b \x01(\x04R\fmailboxDepth\x12\x1a\n" +
+	"\brestarts\x18\t \x01(\x04R\brestarts\x12#\n" +
+	"\rsupervisor_id\x18\n" +
+	" \x01(\tR\fsupervisorId\x12\x19\n" +
+	"\brealm_id\x18\v \x01(\x04R\arealmId\"\xe6\x01\n" +
 	"\n" +
 	"TowerEvent\x12D\n" +
 	"\ractor_started\x18\x01 \x01(\v2\x1d.pneumo.tower.v1.ActorStartedH\x00R\factorStarted\x12@\n" +
 	"\n" +
 	"actor_down\x18\x02 \x01(\v2\x1f.pneumo.tower.v1.ActorDownEventH\x00R\tactorDown\x12G\n" +
 	"\x0etransport_mode\x18\x03 \x01(\v2\x1e.pneumo.tower.v1.TransportModeH\x00R\rtransportModeB\a\n" +
-	"\x05event\"\xbd\x01\n" +
+	"\x05event\"\xec\x01\n" +
 	"\fActorStarted\x12%\n" +
-	"\x0eapplication_id\x18\x06 \x01(\tR\rapplicationId\x12\x19\n" +
-	"\bactor_id\x18\x01 \x01(\x04R\aactorId\x12\x1d\n" +
+	"\x0eapplication_id\x18\x01 \x01(\tR\rapplicationId\x12\x19\n" +
+	"\bactor_id\x18\x02 \x01(\x04R\aactorId\x12\x1d\n" +
 	"\n" +
-	"actor_name\x18\x02 \x01(\tR\tactorName\x12\x1d\n" +
+	"actor_name\x18\x03 \x01(\tR\tactorName\x12\x1d\n" +
 	"\n" +
-	"actor_type\x18\x03 \x01(\tR\tactorType\x12\x17\n" +
-	"\anode_id\x18\x04 \x01(\tR\x06nodeId\x12\x14\n" +
-	"\x05epoch\x18\x05 \x01(\x04R\x05epoch\"\xd7\x01\n" +
+	"actor_type\x18\x04 \x01(\tR\tactorType\x12\x17\n" +
+	"\anode_id\x18\x05 \x01(\tR\x06nodeId\x12(\n" +
+	"\x10node_instance_id\x18\x06 \x01(\x04R\x0enodeInstanceId\x12\x19\n" +
+	"\brealm_id\x18\a \x01(\x04R\arealmId\"\x86\x02\n" +
 	"\x0eActorDownEvent\x12%\n" +
-	"\x0eapplication_id\x18\a \x01(\tR\rapplicationId\x12\x19\n" +
-	"\bactor_id\x18\x01 \x01(\x04R\aactorId\x12\x1d\n" +
+	"\x0eapplication_id\x18\x01 \x01(\tR\rapplicationId\x12\x19\n" +
+	"\bactor_id\x18\x02 \x01(\x04R\aactorId\x12\x1d\n" +
 	"\n" +
-	"actor_name\x18\x02 \x01(\tR\tactorName\x12\x1d\n" +
+	"actor_name\x18\x03 \x01(\tR\tactorName\x12\x1d\n" +
 	"\n" +
-	"actor_type\x18\x03 \x01(\tR\tactorType\x12\x17\n" +
-	"\anode_id\x18\x04 \x01(\tR\x06nodeId\x12\x14\n" +
-	"\x05epoch\x18\x05 \x01(\x04R\x05epoch\x12\x16\n" +
-	"\x06reason\x18\x06 \x01(\tR\x06reason\"<\n" +
+	"actor_type\x18\x04 \x01(\tR\tactorType\x12\x17\n" +
+	"\anode_id\x18\x05 \x01(\tR\x06nodeId\x12(\n" +
+	"\x10node_instance_id\x18\x06 \x01(\x04R\x0enodeInstanceId\x12\x16\n" +
+	"\x06reason\x18\a \x01(\tR\x06reason\x12\x19\n" +
+	"\brealm_id\x18\b \x01(\x04R\arealmId\"<\n" +
 	"\rTransportMode\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x12\n" +
 	"\x04mode\x18\x02 \x01(\tR\x04modeB\x1dZ\x1bpneumo/pkg/pb/tower;towerpbb\x06proto3"

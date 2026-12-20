@@ -4,49 +4,31 @@ package pneumo.envelope.v1;
 
 option go_package = "pneumo/pkg/pb/envelope;envelopepb";
 
-// Envelope is the unit sent between nodes. Actor IDs are numeric and allocated
-// by the owning node; well-known names never travel in an envelope.
+// ActorAddress is the complete numeric mailbox identity:
+// (realm, node instance, actor incarnation).
+message ActorAddress {
+  uint64 realm = 1;
+  uint64 node = 2;
+  uint64 actor = 3;
+}
+
+// RealmHint lets a receiving realm learn how to publish replies or forwarded
+// messages back to another realm. It is only attached on cross-realm traffic.
+message RealmHint {
+  uint64 realm = 1;
+  string redis_url = 2;
+}
+
+// Envelope is published on the Redis channel derived from target. Sender and
+// reply_to are complete actor addresses, so replies route without connection
+// affinity.
 message Envelope {
-  uint64 target_actor_id = 1;
-  uint64 target_epoch = 2; // node incarnation (creation)
-  uint64 sender_actor_id = 3;
+  ActorAddress target = 1;
+  ActorAddress sender = 2;
+  ActorAddress reply_to = 3;
   string msg_type = 4;
   bytes payload = 5;
   string correlation_id = 6;
-  uint64 reply_to_actor_id = 7;
-  bytes trace_id = 8;
-}
-
-// ControlMessage travels on the dedicated control stream between two nodes.
-message ControlMessage {
-  oneof kind {
-    Heartbeat heartbeat = 1;
-    ActorRegister actor_register = 2;
-    ActorDown actor_down = 3;
-  }
-}
-
-message Heartbeat {
-  string node_id = 1;
-  int64 unix_nano = 2;
-}
-
-// ActorRegister publishes a local incarnation. A running registration with a
-// non-empty name is also the replication message for the well-known registry.
-message ActorRegister {
-  uint64 actor_id = 1;
-  string actor_type = 2;
-  string node_id = 3;
-  uint64 epoch = 4;
-  string state = 5;
-  string name = 6;
-}
-
-message ActorDown {
-  uint64 actor_id = 1;
-  uint64 epoch = 2;
-  string reason = 3;
-  string actor_type = 4;
-  string node_id = 5;
-  string name = 6;
+  bytes trace_id = 7;
+  repeated RealmHint route_hints = 8;
 }

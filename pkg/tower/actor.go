@@ -20,10 +20,6 @@ type towerEventMsg struct {
 	event *towerpb.TowerEvent
 }
 
-type towerDropPeerMsg struct {
-	nodeID string
-}
-
 func (t *Tower) startAPIActor() {
 	id := t.rt.NextActorID()
 	mb := t.rt.NewMailbox("tower", t.rt.Epoch())
@@ -88,12 +84,6 @@ func (t *Tower) handleTowerMessage(_ context.Context, msg *actor.Message) (proto
 			actor.Tell(t.rt.Target(ref), payload.event)
 		}
 
-	case *towerDropPeerMsg:
-		for ref := range t.watchers {
-			if ref.NodeID == payload.nodeID {
-				delete(t.watchers, ref)
-			}
-		}
 	}
 	return nil, nil
 }
@@ -105,43 +95,27 @@ func (t *Tower) enqueueTowerEvent(ev *towerpb.TowerEvent) {
 		return
 	}
 	t.apiMailbox.Deliver(&actor.Message{
-		TargetActorID: t.apiID,
-		TargetEpoch:   t.rt.Epoch(),
-		Type:          "tower.event",
-		Payload:       &towerEventMsg{event: ev},
-	})
-}
-
-// dropPeerObservers is invoked through the runtime peer-down hook. Remote
-// observers on a disconnected node are no longer reachable; local observers
-// are unaffected.
-func (t *Tower) dropPeerObservers(nodeID string) {
-	if t.apiMailbox == nil {
-		return
-	}
-	t.apiMailbox.Deliver(&actor.Message{
-		TargetActorID: t.apiID,
-		TargetEpoch:   t.rt.Epoch(),
-		Type:          "tower.drop_peer",
-		Payload:       &towerDropPeerMsg{nodeID: nodeID},
+		Target:  t.rt.LocalRef(t.apiID),
+		Type:    "tower.event",
+		Payload: &towerEventMsg{event: ev},
 	})
 }
 
 func actorRefFromAddress(a *towerpb.ActorAddress) (actor.ActorRef, bool) {
-	if a == nil || a.GetNodeId() == "" || a.GetEpoch() == 0 || a.GetActorId() == 0 {
+	if a == nil || a.GetRealm() == 0 || a.GetNode() == 0 || a.GetActor() == 0 {
 		return actor.ActorRef{}, false
 	}
 	return actor.ActorRef{
-		NodeID:  a.GetNodeId(),
-		Epoch:   a.GetEpoch(),
-		ActorID: actor.ActorID(a.GetActorId()),
+		Realm:   a.GetRealm(),
+		Node:    a.GetNode(),
+		ActorID: actor.ActorID(a.GetActor()),
 	}, true
 }
 
 func actorAddressFromRef(ref actor.ActorRef) *towerpb.ActorAddress {
 	return &towerpb.ActorAddress{
-		NodeId:  ref.NodeID,
-		Epoch:   ref.Epoch,
-		ActorId: uint64(ref.ActorID),
+		Realm: ref.Realm,
+		Node:  ref.Node,
+		Actor: uint64(ref.ActorID),
 	}
 }

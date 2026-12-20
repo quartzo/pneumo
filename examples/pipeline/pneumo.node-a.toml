@@ -1,11 +1,15 @@
 node_id = "node-a"
+redis_url = "redis://127.0.0.1:6379"
+
 metrics_addr = "127.0.0.1:9101"
 drain_timeout = "5s"
 boot_timeout = "20s"
 
+# node-b is an independent realm with its own Redis.
 [[peers]]
 node_id = "node-b"
-addr = "127.0.0.1:9002"
+redis_url = "redis://127.0.0.1:6380"
+
 
 # Node-a tree:
 #   root (one_for_one)

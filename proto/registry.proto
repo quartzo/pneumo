@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package pneumo.registry.v1;
+
+option go_package = "pneumo/pkg/pb/registry;registrypb";
+
+// LookupName is handled by the node-local registry system actor. A remote node
+// asks the owner node to resolve a name; there is no replicated registry.
+message LookupNameRequest {
+  string name = 1;
+}
+
+message LookupNameResponse {
+  bool found = 1;
+  uint64 realm = 2;
+  uint64 node = 3;
+  uint64 actor = 4;
+}

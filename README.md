@@ -1,71 +1,131 @@
 # Pneumo v0
 
-An isolated-actor runtime and control plane in Go. The goal is to externalize Erlang's actor model: typed Protobuf fire-and-forget `Tell`, supervisors that are themselves actors with a TOML-declared hierarchy, monitors, an in-memory fast path, and transparent QUIC transport between nodes.
+An isolated-actor runtime and control plane in Go. The goal is to externalize Erlang's actor model: typed Protobuf fire-and-forget `Tell`, monitors, supervisors that are themselves actors with a TOML-declared hierarchy, a node-local name registry, and numeric mailboxes transported over **Redis Pub/Sub**.
 
-There is no separate admin/control port or RPC service. The Tower is a system actor reachable through the node's normal actor transport and name registry; the CLI is a temporary actor node using that same transport.
+There is no QUIC, no TLS certificate management, and no dedicated RPC/control port. Each machine normally has its own Redis realm and independent Tower/runtime; nodes in the same realm use its Redis, and messages between realms are published directly to the destination realm's Redis. Same-node deliveries use an in-memory fast path.
 
 ## Semantics
 
-- **`Tell` is pure fire-and-forget.** It returns no error, status, ACK, or admission confirmation. It never waits for mailbox space, processing, or the network.
-- **The mailbox is FIFO, dynamic, and unbounded.** There is no capacity, admission rejection, load shedding, or `ErrMailboxFull`. Memory grows while production outpaces consumption; rate limiting belongs to the application.
-- **The QUIC outbound queue is also unbounded per session.** The writer waits on QUIC; `Tell` only enqueues. Messages can be lost when there is no route, a session drops, the actor is draining, the node Epoch changed, or the ActorID no longer exists. There is no retry or replay.
-- **`Ask` is a helper on top of `Tell`.** It sends a normal request with a `correlation_id` and waits for an application response or for `ctx` timeout/cancellation. It is not an ACK: a lost request, a dead actor, or a lost reply end only in a timeout.
-- **A crash belongs to the actor, not the process.** A handler panic is recovered by the actor loop; the incarnation, its ActorID, and its mailbox are retired. The supervisor actor receives `DOWN` and decides whether to restart. The node Epoch does not change; the new actor receives a new numeric ActorID. The QUIC connection between nodes is unaffected.
+- **`Tell` is pure fire-and-forget.** It returns no error, status, ACK, or admission confirmation. It never waits for mailbox space, processing, Redis, or the network.
+- **The mailbox is FIFO, dynamic, and unbounded.** There is no capacity, admission rejection, load shedding, or `ErrMailboxFull`. Memory grows while production outpaces consumption.
+- **Each directed actor pair has its own unbounded publish queue and writer.** The writer waits on Redis; `Tell` only enqueues. Messages can be lost when there is no subscriber, Redis is unavailable, the actor is draining, or the target ActorID no longer exists. There is no retry or replay.
+- **`Ask` is a helper on top of `Tell`.** It sends a request with a correlation ID and reply mailbox, and waits for an application response or `ctx` timeout. It is not an ACK.
+- **A crash belongs to the actor, not the process.** A handler panic is recovered by the actor loop; the incarnation, its ActorID, and its mailbox are retired. The supervisor actor receives `DOWN` and decides whether to restart. The node instance identity does not change; the new actor receives a new numeric ActorID.
+
+## Identity and addressing
+
+```text
+ActorRef = (realm, node_instance, actor_id)
+```
+
+- **`realm`**: `uint64` derived from the **advertised Redis identity** (`redis_identity`, canonical `host:port`, lower-case, explicit port) using SHA-256 truncated to 64 bits. Scheme, credentials, and DB number are connection details and do not change the realm. `redis_identity` defaults from `redis_url`; for the local `localhost/loopback:6379` endpoint it defaults to `<hostname>:6379` so different machines do not all hash to the same realm. `0` is reserved/invalid.
+- **`node_instance`**: random non-zero `uint64` generated on every node boot. It is not configured and is never reused by design, even if Redis is flushed.
+- **`actor_id`**: monotonic local `uint64`, never reused during that node instance. IDs `1` and `2` are reserved for the node-local registry and the reply inbox.
+- **Node alias**: operator-facing name (`node_id` in TOML, e.g. `node-a`). It is **not** part of the mailbox identity. Each node registers `alias -> node_instance` in a small Redis hash used for boot-time dependency resolution and CLI discovery.
+- **Well-known actor names** (`worker-0`, `router`, `aggregator`, `__tower`) exist only in the node-local registry and never travel in envelopes.
+
+Examples:
+
+```text
+realm=4f3c... node_instance=00ab... actor=7
+```
+
+### Local and remote delivery
+
+1. `target.realm == local.realm && target.node == local.node_instance`: direct in-memory delivery to the local mailbox; Redis is not involved.
+2. Same realm, different node instance: publish the `Envelope` on the Redis channel derived from the target mailbox.
+3. Different realm: the runtime looks up `realm -> redis://host:port` in its append-only realm route table and publishes directly on the destination Redis. Configured peers populate routes at boot; cross-realm envelopes also carry verified route hints for foreign `sender`/`reply_to` realms so replies can be routed back.
+
+### Remote name resolution
+
+Each node has exactly one local registry system actor (reserved ActorID `1`) with its own mailbox and loop. There is **no replicated registry and no remote cache**.
+
+- Local names are bound by the runtime when an actor starts and unbound on crash/stop.
+- To resolve a name on another node, a node maps the node alias to `(realm, node_instance)` through its local Redis directory or a configured peer's Redis directory, then sends `LookupNameRequest` directly to that node's registry actor and waits for `LookupNameResponse`.
+- Boot dependencies and per-send remote name targets use this direct lookup. If the owner node is unreachable or the name is unbound, the lookup fails and the message is dropped.
+
+When `worker-0` restarts:
+
+```text
+before: "worker-0" -> (realm, node-b-instance, ActorID 12)
+after:  "worker-0" -> (realm, node-b-instance, ActorID 13)
+```
+
+The old ActorRef is dead. The PoC Router resolves the remote Worker name before sending; this is name resolution, not a self-updating ActorRef.
 
 ## Supervision hierarchy and monitors
-
-The runtime provides an Erlang-style monitor primitive:
 
 ```go
 ref, ok := rt.Monitor(observerID, targetID)
 rt.Demonitor(ref)
 ```
 
-When the monitored incarnation is removed, the runtime delivers a system message `MonitorDown{Ref, Target, Reason}` to the observer's mailbox. A monitor is one-way, fires once for that `ActorID`, and is removed automatically when the observer dies; `Demonitor` cancels it. A restart creates another `ActorID`, so the old monitor does not follow the new incarnation. In v0 both observer and target are local actors on the same node; supervisors use monitors to detect child death.
+When the monitored incarnation is removed, the runtime delivers `MonitorDown{Ref, Target, Reason}` to the observer's mailbox. A monitor is one-way, fires once for that ActorID, and is removed automatically when the observer dies. In v0 both sides are local actors on the same node; supervisors use monitors to detect child death.
 
-Every supervisor is an actor with its own mailbox and loop (`pkg/supervisor`). Each root supervisor (empty `parent`) is an independent application; one host runtime can run several roots:
+Every supervisor is an actor with its own mailbox and loop (`pkg/supervisor`). Each root supervisor (empty `parent`) is an independent application; one node runtime can run several roots:
 
 ```text
-host runtime
+node runtime
 ├── application pipeline
 │   └── pipeline (one_for_one root supervisor)
 │       ├── aggregator
 │       ├── workers (rest_for_one)
-│       │   ├── worker-0
-│       │   ├── worker-1
-│       │   └── worker-2
 │       └── ingest (one_for_one)
-│           ├── router
-│           └── source
 └── application billing
     └── billing (root supervisor)
-        └── ...
 ```
 
-- A supervisor starts its children in order, monitors each one, and receives `MonitorDown` in its own mailbox.
-- `one_for_one` restarts only the failed child; `rest_for_one` restarts the failed child and every later sibling; `one_for_all` restarts every child of that supervisor.
-- Each supervisor has its own `max_restarts`/`window`. When its restart intensity is exhausted, the supervisor terminates (stopping and removing its children) and its parent supervisor receives `DOWN` and decides whether to restart that subtree using the parent's strategy and intensity.
-- If an application's root supervisor exhausts its intensity, that application's tree ceases to exist. Other root supervisors/applications in the same host runtime are unaffected. The Tower actor remains available.
-- Applications are independent: local `depends_on` cannot cross root supervisors; remote name dependencies are allowed. There is no remote supervision across nodes.
-- The Tower does not make restart decisions. The node manager (`pkg/tower`) starts/stops every application root; the Tower actor only serves control/observability.
+- A supervisor starts children in order, monitors each one, and receives `MonitorDown` in its mailbox.
+- `one_for_one` restarts only the failed child; `rest_for_one` restarts the failed child and later siblings; `one_for_all` restarts every child.
+- Each supervisor has its own `max_restarts`/`window`. Exhaustion terminates the supervisor, stops/removes its children, and sends `DOWN` to its parent supervisor, which applies its own strategy/budget.
+- Root exhaustion affects only that application; other applications in the runtime are unaffected. The Tower actor remains available.
+- Local `depends_on` cannot cross root applications. Remote dependencies are awaited by node alias + actor name lookup.
+- The node manager (`pkg/tower`) starts/stops application roots; the Tower system actor only serves control/observability.
 
-## Identity, names, and registry
-
-- **`node_id`** is the node's name in the cluster.
-- **`Epoch`** is the node process incarnation, fixed for one boot. A new process gets another Epoch.
-- **`ActorID`** is a `uint64` allocated by a local monotonic counter and never reused during that boot. It is not a name.
-- **`ActorRef`** is immutable: `(NodeID, Epoch, ActorID)`. It is what travels in an envelope and what `Tell` uses.
-- **Well-known name** (`worker-0`, `router`, `aggregator`, or the reserved system name `__tower`) exists only in TOML, the supervisor tree, and the name service. It is not identity and never travels in an envelope.
-- **Registry** is a system actor with its own mailbox and loop. It keeps `name → current ActorRef`; bind/unbind operations are messages processed by that loop, and lookups read an immutable snapshot. Bindings of running actors are replicated to peer nodes through `ActorRegister`/`ActorDown`, so any node can resolve a name to the current ActorRef.
-
-When `worker-0` restarts:
+## Transport: Redis Pub/Sub
 
 ```text
-before: "worker-0" → (node-b, epoch 7, ActorID 12)
-after:  "worker-0" → (node-b, epoch 7, ActorID 13)
+Redis channel = pneumo:<realm-hex>:<node-instance-hex>:<actor-id-hex>
+message       = serialized Envelope Protobuf
 ```
 
-The old ActorRef is dead. The PoC Router uses a **name target**: before each send it resolves the name in the registry snapshot and the message goes to the current ActorRef. That is name resolution, not a self-updating ActorRef. If the name is unbound during the restart window, the message is lost; if someone holds the old ActorRef, it remains dead even after the rebind.
+Envelope:
+
+```proto
+message ActorAddress { uint64 realm = 1; uint64 node = 2; uint64 actor = 3; }
+message Envelope {
+  ActorAddress target = 1;
+  ActorAddress sender = 2;
+  ActorAddress reply_to = 3;
+  string msg_type = 4;
+  bytes payload = 5;
+  string correlation_id = 6;
+  bytes trace_id = 7;
+}
+```
+
+- Every local actor mailbox subscribes its Redis channel when registered and unsubscribes when removed.
+- A node has one local Redis Pub/Sub subscriber connection. It keeps an append-only `realm -> remoteRoute{redis_url, client}` table; publishing to another realm uses that realm's Redis client and channel. Subscriber messages are decoded and delivered into unbounded local mailboxes.
+- `Send` keys a per-pair channel by `(sender mailbox, target mailbox)`. Each pair has its own FIFO queue and writer goroutine; a slow pair writer does not block another pair's queue. Pair channels idle for 30 seconds are closed.
+- Redis Pub/Sub is at-most-once: messages published while no subscriber exists are lost; Redis restart/reconnect or output-buffer limits can drop messages. There is no persistence or replay.
+- Redis connection handling, memory, CPU, and the shared publish client remain shared by all pairs in a node.
+
+## Realm discovery
+
+Every realm host registers a realm-level `DirectoryActor` at the reserved system mailbox:
+
+```text
+(realm, 0, SystemDirectoryActorID=3)
+```
+
+It is also registered under the local name `__directory`. Node instance `0` is a reserved realm-system namespace and does not collide with random node instances. Discovery messages are ordinary actor messages (`DirectoryState`) delivered to this mailbox; there is no special Redis channel or transport subscription.
+
+- `DirectoryState` contains the complete set of known `{realm, redis_url}` records (no deltas).
+- Each URL is canonicalized and its realm hash recomputed; mismatches are rejected.
+- An actor can register multiple well-known names for the same mailbox (`Runtime.BindName` / `UnbindName`); removing the actor unbinds all of them.
+- `discovery_seeds` lists bootstrap Redis URLs. On startup, when a new record is learned, and periodically, the directory actor publishes its complete state to known peers.
+- Peers that have not been heard from are retried (fast retry until first contact, then daily). After 7 days without any sign of life a peer is marked dormant; the identity mapping is never removed and is revived by any incoming directory message.
+- A receiving peer interns URLs into its append-only route table and, if it learned something new, sends its full state to all known peers. Without new records it does not republish, which stops gossip loops without version numbers.
 
 ## Layout
 
@@ -73,27 +133,27 @@ The old ActorRef is dead. The PoC Router uses a **name target**: before each sen
 proto/                      Protobuf contracts
 cmd/pneumo/                 CLI: up and tree
 cmd/protoc-gen-pneumo/      generator for typed handlers and clients
-pkg/actor/                  Runtime, immutable numeric ActorRef, Target/name, unbounded Mailbox, Tell, Ask, Loop, Monitor/DOWN
-pkg/supervisor/             actor supervisors: children, strategies, intensity, hierarchy, observable ViewStore
-pkg/registry/               system actor resolving well-known names -> current ActorRef
-pkg/transport/              Transport interface + QUIC implementation (server nodes and dial-only actor clients)
-pkg/tower/                  TOML, node/application manager, Tower system actor, temporary CLI actor node
+pkg/actor/                  Runtime, numeric ActorRef, Target/name, Mailbox, Tell, Ask, Loop, Monitor/DOWN
+pkg/supervisor/             actor supervisors, strategies, hierarchy, observable ViewStore
+pkg/registry/               node-local registry system actor
+pkg/transport/              Transport interface + Redis Pub/Sub implementation
+pkg/tower/                  TOML, node manager, Tower actor, temporary CLI actor node
 pkg/observability/          low-cardinality Prometheus metrics and event bus
 examples/pipeline/          Source -> Router -> Workers -> Aggregator PoC + TOMLs
 ```
 
-`protoc-gen-pneumo` reads unary services. A method returning `google.protobuf.Empty` generates `Tell` only; a method with its own response generates `Tell` and `Ask`. Generated code lives in `pkg/pb/*/*.pneumo.pb.go` and is checked in. To regenerate it you need `protoc` and `protoc-gen-go`:
-
-```bash
-make proto
-```
-
 ## Running the PoC
 
-Requirement: Go 1.27.5+ (the version declared in `go.mod`).
+Requirements: Go 1.27.5+ and Redis reachable at `redis://127.0.0.1:6379` (or configured `redis_url`).
 
 ```bash
 make build
+```
+
+Start Redis if needed, for example:
+
+```bash
+redis-server --port 6379
 ```
 
 ### 1. Monolith, everything in memory
@@ -102,97 +162,86 @@ make build
 ./bin/pneumo up -c examples/pipeline/pneumo.monolith.toml
 ```
 
-All actors run on node `monolith`. `listen_addr` is omitted and defaults to `127.0.0.1:9000`. Source sends 120 `TaskEvent` messages; every 17th has `should_panic=true`. There are 7 panics and typically 113 completed results — messages sent exactly during the window in which a Worker name is being rebound may be lost. Aggregator logs a summary once per second:
+All actors run in one node runtime; since every target is local, application traffic uses the in-memory fast path. Source sends 120 `TaskEvent` messages, every 17th with `should_panic=true`: 7 panics and typically 113 completed results. Aggregator logs a summary once per second.
 
-```text
-msg="aggregator summary" actor_name=aggregator ... received=113 completed=113
-```
+### 2. Distributed across two terminals via Redis
 
-Stop with `Ctrl-C`; the root supervisor stops its children in reverse order, draining actors before shutdown.
-
-### 2. Distributed across two terminals over QUIC
-
-Terminal A (uses the default listen address `127.0.0.1:9000`):
+Each node has its own Redis realm:
 
 ```bash
+# realm A / node-a
+redis-server --port 6379 --save '' --appendonly no --daemonize yes
+# realm B / node-b
+redis-server --port 6380 --save '' --appendonly no --daemonize yes
+
+# terminal A
 ./bin/pneumo up -c examples/pipeline/pneumo.node-a.toml
-```
-
-Terminal B (listens on `127.0.0.1:9002`):
-
-```bash
+# terminal B
 ./bin/pneumo up -c examples/pipeline/pneumo.node-b.toml
 ```
 
-`Source`, `Router`, and `Aggregator` run on A; the three `Workers` run on B. The Router uses the same typed clients as in the monolith; to the Router, Workers are just actors. The path is selected by the actor's `node`:
+Node A uses Redis `6379`; node B uses Redis `6380` and advertises identity `127.0.0.1:6380`. Their configs list each other under `[[peers]]` (`node_id` + `redis_url`). `Source`, `Router`, and `Aggregator` run on A; Workers run on B. The Router resolves Worker names through B's Redis directory and B's registry, then publishes directly on B's Redis. Results are published back on A's Redis. No Redis is shared between the machines/realms.
 
-- same node: `in_memory` fast path, no Protobuf serialization;
-- another node: `quic`, with a Protobuf `Envelope` on one unidirectional stream per message.
-
-Startup order of the terminals does not matter within `boot_timeout`. A depends on remote Worker names and B depends on the remote Aggregator name; `ActorRegister(running)` control messages feed the replicated name registry, and a dependent starts only after all its names resolve. Workers keep restarting through `rest_for_one`; when a Worker name is rebound, the registry points it to the new ActorID. Aggregator should again reach close to 113 completed results.
-
-`peers` must be symmetric. To avoid simultaneous-dial races, only the node with the lexicographically smaller `node_id` initiates cluster dialing; the other accepts.
-
-### 3. Live tree, events, and metrics
-
-With the nodes running, in another terminal:
+### 3. Live tree and metrics
 
 ```bash
-./bin/pneumo tree                               # default 127.0.0.1:9000 (node A / monolith)
-./bin/pneumo tree --addr 127.0.0.1:9002         # node B
+./bin/pneumo tree                                            # nodes in the local realm (6379)
+./bin/pneumo tree --node node-a                              # one node in the local realm
+./bin/pneumo tree --redis redis://127.0.0.1:6380 --node node-b
 ```
 
-`--addr` is the node's normal actor-transport address, not a dedicated control endpoint. The CLI creates a temporary actor node, dials that address, resolves the well-known name `__tower` through the normal replicated name registry, and sends `GetTreeRequest` to the Tower actor with its own `ActorRef` as `reply_to`.
+Example discovery seed in a node TOML:
 
-Typical node B output after the burst:
+```toml
+discovery_seeds = ["redis://127.0.0.1:6380"]
+```
+
+The CLI is itself a temporary actor node in the realm. It resolves the node alias through the Redis node directory, looks up `__tower` in that node's local registry, and sends `GetTreeRequest`/`WatchEventsRequest` as ordinary actor messages. `GetTreeResponse` and `TowerEvent` arrive in its observer mailbox.
 
 ```text
 node node-b
-APP      SUPERVISOR  ACTOR     MAILBOX_ID  TYPE    STATE    EPOCH                DEPTH  RESTARTS
-workers  workers     worker-0  13          worker  running  2367409114791023642  0      2
-                     worker-1  14          worker  running  2367409114791023642  0      4
-                     worker-2  16          worker  running  2367409114791023642  0      7
+APP      SUPERVISOR  ACTOR     MAILBOX_ID  TYPE    STATE    NODE_INSTANCE     DEPTH  RESTARTS
+workers  workers     worker-0  13          worker  running  a91f0c2d4e5b6789  0      2
 ```
 
-`APP` is the root supervisor ID (the application); `ACTOR` is the well-known name; `MAILBOX_ID` is the current incarnation's numeric ActorID. All actors on the same node share the node `EPOCH`; an actor restart changes only `MAILBOX_ID` and restarts. `GetTree` shows the local actors of the queried node; there is no cluster-wide aggregation in v0.
+Metrics:
 
-### Tower and CLI as actor messages
+```bash
+curl -s http://127.0.0.1:9101/metrics | grep '^pneumo_'   # node A
+curl -s http://127.0.0.1:9102/metrics | grep '^pneumo_'   # node B
+```
 
-The Tower is a system actor separate from supervisors, with its own mailbox and loop, registered under the well-known name `__tower` in the node's ordinary name registry. It exposes no RPC service and makes no restart decisions:
+- `pneumo_mailbox_depth{node_id,actor_type}` (Gauge)
+- `pneumo_messages_processed_total{node_id,actor_type,msg_type}` (Counter)
+- `pneumo_message_processing_seconds{node_id,actor_type}` (Histogram)
+- `pneumo_actor_restarts_total{node_id,actor_type,reason}` (Counter; `panic`, `init`, `rest_for_one`, `one_for_all`)
+- `pneumo_transport_messages_sent_total{node_id,mode}` (Counter; `in_memory` or `redis`)
 
-- `GetTreeRequest` is an ordinary message whose `reply_to` is the requester's `ActorRef`. The Tower actor replies with `GetTreeResponse` via `Tell`.
-- `WatchEventsRequest` is an ordinary message carrying the observer's `ActorRef`. The Tower stores that address in application state; each event (`ActorStarted`, `ActorDown`, `TransportMode`) is sent with `Tell` to the observer's mailbox.
-- `UnwatchEventsRequest` removes the observer. Disconnecting the observer's node session also removes its watchers through a runtime peer-down hook.
-- There is no subscription stream, opcode, bidirectional stream, dedicated control port, or runtime `subscribe` primitive. Observation is just the Tower actor's behavior when it processes a message.
-
-The CLI does not open a UDP listener. It starts a dial-only QUIC actor node, connects to the host node's normal transport listener, and receives replies/events as ordinary envelopes in its local observer mailbox. The host accepts this ephemeral peer on its normal listener and routes responses back over the same QUIC connection. If the CLI goes away, its session closes and its watchers are removed.
+`node_id` in metrics is the operator-facing node alias. Actor IDs, node instances, and realms are never metric labels.
 
 ## Configuration
 
-Complete examples are in `examples/pipeline/*.toml`. Main fields:
+Examples are in `examples/pipeline/*.toml`:
 
 ```toml
-node_id = "host-a"
-# listen_addr defaults to 127.0.0.1:9000 when omitted
-metrics_addr = "127.0.0.1:9101"  # Prometheus
+node_id = "host-a"               # operator-facing alias, not part of ActorRef
+# redis_url defaults to redis://127.0.0.1:6379
+# redis_identity defaults from redis_url (loopback:6379 -> <hostname>:6379)
+# redis_identity = "host-a.internal:6379"
+metrics_addr = "127.0.0.1:9101"
 drain_timeout = "5s"
 boot_timeout = "20s"
 
-[[peers]]
-node_id = "node-b"
-addr = "127.0.0.1:9002"
-
-# Each root supervisor (empty parent) is an independent application.
 [[supervisor]]
 id = "pipeline"
-strategy = "one_for_one"         # or rest_for_one | one_for_all
-max_restarts = 50                # default: 5
-window = "60s"                   # default: 30s
+strategy = "one_for_one"          # or rest_for_one | one_for_all
+max_restarts = 50
+window = "60s"
 
 [[supervisor]]
 id = "workers"
 parent = "pipeline"
-order = 20                       # ordering among children of the same supervisor
+order = 20
 strategy = "rest_for_one"
 max_restarts = 50
 window = "60s"
@@ -202,7 +251,6 @@ id = "aggregator"
 type = "aggregator"
 supervisor = "pipeline"
 order = 10
-instances = 1
 node = "host-a"
 
 [[actor]]
@@ -211,36 +259,16 @@ type = "worker"
 supervisor = "workers"
 order = 10
 depends_on = ["aggregator"]
-instances = 3                    # names worker-0, worker-1, worker-2
+instances = 3                     # names worker-0, worker-1, worker-2
 node = "host-a"
 ```
 
-- A node configuration may have one or more root supervisors; each root is an independent application with its own restart budget and lifecycle. There is no `tower_addr` and no per-application control port.
-- Children of the same supervisor are ordered by `order`, then by name. Local dependencies must point to actors that start earlier in the same application; cross-application local dependencies are rejected. Remote dependencies are awaited by name in the registry.
-- In a multi-node configuration, each file declares its own local supervisors/tree; a declaration whose `node` is not local is not started and only provides remote dependency names.
-- `[actor.params]` is passed to the actor factory without interpretation by the Tower.
+- Each root supervisor (empty `parent`) is an independent application. A node may host several roots.
+- Children of the same supervisor are ordered by `order`, then name. Local dependencies must start earlier in the same application; cross-application local dependencies are rejected.
+- Across machines/realms, add `[[peers]]` with `node_id` and the peer's reachable `redis_url`; each file declares local actors and remote declarations used as dependency aliases. `node` values refer to the `node_id` alias of the owning runtime.
+- Route hints on cross-realm envelopes carry only foreign realm URLs; the receiver recomputes the hash, rejects mismatches, and interns valid routes into its append-only table.
+- `[actor.params]` is passed to the actor factory without interpretation.
 - The actor name `__tower` is reserved for the Tower system actor.
-
-Supervision:
-
-- `one_for_one` restarts only the failed child;
-- `rest_for_one` restarts the failed child and later siblings of the same supervisor in start order; affected siblings are stopped in reverse order before restart;
-- `one_for_all` stops and restarts every child of the supervisor;
-- `max_restarts` counts recoveries within `window`; when exhausted, the supervisor terminates and failure escalates to its parent;
-- when a supervisor shuts down, children stop in reverse order; actors enter `draining`, stop accepting new deliveries, consume the existing queue in FIFO order, and terminate. After `drain_timeout`, the remainder is discarded.
-
-### TLS
-
-Without TLS configuration, each node generates an in-memory self-signed certificate with `CN = node_id`. This development mode encrypts QUIC but does not authenticate identities. The node's normal transport listener also accepts an ephemeral actor-client node (such as the CLI) whose CN is not in `peers`.
-
-For mTLS, configure files with CA-signed certificates, `CN = node_id`, and a DNS SAN equal to `node_id`:
-
-```toml
-[tls]
-cert_file = "/path/node-a.crt"
-key_file = "/path/node-a.key"
-ca_file = "/path/ca.crt"
-```
 
 ## Tests
 
@@ -249,21 +277,8 @@ make test
 # equivalent to: go test -race ./...
 ```
 
-Main coverage:
-
-- unbounded FIFO mailbox, draining, Epoch drops, and `Tell` without a consumer;
-- numeric monotonic ActorID, immutable ActorRef, name rebinding, and registry actor;
-- `Monitor`/`DOWN`: single delivery, `Demonitor`, cleanup on observer death, and no propagation to a new ActorID;
-- non-blocking `Tell` without confirmation; `Ask` with reply, timeout, and late reply;
-- panic isolation, `one_for_one` / `rest_for_one` / `one_for_all`, and nested supervisors;
-- child-supervisor budget exhaustion: it terminates, the parent receives `DOWN`, and the subtree restarts without affecting healthy siblings;
-- multiple independent root applications in one host runtime: one root exhausting its budget does not affect the other;
-- restart limit and sliding window, including an injected clock;
-- `depends_on` boot order, `starting` state during `Init`, and reverse-order shutdown;
-- real loopback QUIC with envelopes and control stream;
-- low-cardinality metrics, Tower as a system actor, and CLI receiving `GetTreeResponse`/`TowerEvent` in its own mailbox over the normal actor transport;
-- complete PoC in monolith mode and across two nodes using the same actor code.
+Coverage includes: unbounded FIFO mailbox, numeric ActorRef, multiple names per actor, Monitor/DOWN, Ask timeout, panic isolation, supervisor strategies and escalation, multiple independent root applications, Redis Pub/Sub delivery, realm identity/hash canonicalization, per-pair publish queues, node alias directory, cross-realm routing and route hints, remote registry lookup, full-state DirectoryActor discovery, Tower control messages, and the distributed PoC using two independent miniredis realms.
 
 ## Out of scope for v0
 
-Runtime backpressure, delivery guarantees, persistence of actor state, replay, cross-node shutdown coordination, actor scheduling/rebalancing, per-actor process/VM isolation, manual non-persistent application start via CLI, HTTP/ASGI, and external brokers.
+Tower-authoritative node launch (policy/ad-hoc and leases), distributed/replicated registry, manual non-persistent application start, runtime backpressure, delivery guarantees, persistence/replay, cross-node supervision/shutdown, hot code upgrade, HTTP/ASGI, and external brokers other than Redis.

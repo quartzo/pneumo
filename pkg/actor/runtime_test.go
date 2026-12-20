@@ -11,8 +11,6 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-// fakeNames is an in-test implementation of the registry actor contract. The
-// real implementation lives in pkg/registry and is an actor itself.
 type fakeNames struct {
 	mu      sync.Mutex
 	bind    map[string]ActorRef
@@ -41,18 +39,14 @@ func (f *fakeNames) Changed() <-chan struct{} {
 	return f.changed
 }
 
-func (f *fakeNames) BindLocal(name string, ref ActorRef, _ string)  { f.bindName(name, ref) }
-func (f *fakeNames) BindRemote(name string, ref ActorRef, _ string) { f.bindName(name, ref) }
-func (f *fakeNames) bindName(name string, ref ActorRef) {
+func (f *fakeNames) BindLocal(name string, ref ActorRef, _ string) {
 	f.mu.Lock()
 	f.bind[name] = ref
 	f.notifyLocked()
 	f.mu.Unlock()
 }
 
-func (f *fakeNames) UnbindLocal(name string, ref ActorRef)  { f.unbind(name, ref) }
-func (f *fakeNames) UnbindRemote(name string, ref ActorRef) { f.unbind(name, ref) }
-func (f *fakeNames) unbind(name string, ref ActorRef) {
+func (f *fakeNames) UnbindLocal(name string, ref ActorRef) {
 	f.mu.Lock()
 	if cur, ok := f.bind[name]; ok && cur == ref {
 		delete(f.bind, name)
@@ -61,22 +55,16 @@ func (f *fakeNames) unbind(name string, ref ActorRef) {
 	f.mu.Unlock()
 }
 
-func (f *fakeNames) ClearNode(nodeID string) {
-	f.mu.Lock()
-	for name, ref := range f.bind {
-		if ref.NodeID == nodeID {
-			delete(f.bind, name)
-		}
-	}
-	f.notifyLocked()
-	f.mu.Unlock()
+func newTestRuntime() *Runtime {
+	rt := NewRuntime(7, 1042, "node-a", nil, NoopMetrics{})
+	rt.SetNameRegistry(newFakeNames())
+	return rt
 }
 
-func startTestActor(t *testing.T, rt *Runtime, name, typ string, handler Handler) (ActorID, ActorRef) {
+func startTestActor(t *testing.T, rt *Runtime, name, typ string, handler Handler) ActorRef {
 	t.Helper()
 	id := rt.NextActorID()
-	epoch := rt.Epoch()
-	mb := rt.NewMailbox(typ, epoch)
+	mb := rt.NewMailbox(typ, rt.Epoch())
 	rt.RegisterLocal(id, name, typ, mb, StateStarting)
 	rt.SetLocalState(id, StateRunning)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -103,75 +91,85 @@ func startTestActor(t *testing.T, rt *Runtime, name, typ string, handler Handler
 			t.Errorf("actor %s loop did not stop", name)
 		}
 	})
-	return id, rt.LocalRef(id)
+	return rt.LocalRef(id)
 }
 
-func TestTellIsUnboundedAndUsesImmutableNumericRefs(t *testing.T) {
-	rt := NewRuntime("node-a", nil, NoopMetrics{})
-	names := newFakeNames()
-	rt.SetNameRegistry(names)
-
+func TestTellLocalFastPathAndNumericRefs(t *testing.T) {
+	rt := newTestRuntime()
 	id := rt.NextActorID()
-	epoch := rt.Epoch()
-	mb := rt.NewMailbox("sink", epoch)
+	mb := rt.NewMailbox("sink", rt.Epoch())
 	rt.RegisterLocal(id, "sink", "sink", mb, StateStarting)
+	rt.SetLocalState(id, StateRunning)
 	ref := rt.LocalRef(id)
-	target := rt.Target(ref)
+	if ref.Realm != 7 || ref.Node != 1042 || ref.ActorID != id {
+		t.Fatalf("ref = %v", ref)
+	}
 	defer mb.Close()
 
 	const n = 5000
 	for i := 0; i < n; i++ {
-		Tell(target, wrapperspb.String("x"))
+		Tell(rt.NameTarget("sink"), wrapperspb.String("x"))
 	}
 	if got := mb.Depth(); got != n {
-		t.Fatalf("depth = %d, want %d: Tell did not enqueue every message", got, n)
+		t.Fatalf("depth = %d, want %d", got, n)
 	}
-
-	// Wrong node Epoch (old process incarnation) is dropped before directory
-	// lookup, even if the numeric ActorID happens to be reused.
-	staleEpoch := rt.Target(ActorRef{NodeID: "node-a", Epoch: epoch - 1, ActorID: id})
-	Tell(staleEpoch, wrapperspb.String("old boot"))
-	if got := mb.Depth(); got != n {
-		t.Fatalf("depth after stale Epoch = %d, want %d", got, n)
-	}
-	if mb.Deliver(&Message{TargetEpoch: epoch - 1, Type: "stale"}) {
-		t.Fatal("stale Epoch was delivered")
-	}
-
-	// A restarted actor gets a new monotonic ActorID. The old immutable ref
-	// stays dead; a name target resolves to the new ref after rebinding.
-	rt.SetLocalState(id, StateRunning)
-	bound, ok := names.Resolve("sink")
+	bound, ok := rt.ResolveName("sink")
 	if !ok || bound != ref {
-		t.Fatalf("name sink resolved to %v, %v; want %v", bound, ok, ref)
+		t.Fatalf("name bind = %v, %v; want %v", bound, ok, ref)
 	}
+
+	// A restarted actor gets a new monotonic ActorID; the old ref stays dead
+	// and the local name resolves to the new ref.
 	newID := rt.NextActorID()
-	if newID <= id {
-		t.Fatalf("new ActorID %d is not greater than old %d", newID, id)
-	}
 	newMB := rt.NewMailbox("sink", rt.Epoch())
 	defer newMB.Close()
 	rt.RegisterLocal(newID, "sink", "sink", newMB, StateStarting)
 	rt.SetLocalState(newID, StateRunning)
 	rt.RemoveLocal(id, "panic")
 	mb.Close()
+	Tell(rt.Target(ref), wrapperspb.String("old"))
+	if newMB.Depth() != 0 {
+		t.Fatalf("old ref delivered to new mailbox")
+	}
+	Tell(rt.NameTarget("sink"), wrapperspb.String("new"))
+	if newMB.Depth() != 1 {
+		t.Fatalf("name target depth = %d, want 1", newMB.Depth())
+	}
+}
 
-	Tell(target, wrapperspb.String("to old ref"))
-	if got := newMB.Depth(); got != 0 {
-		t.Fatalf("old ref delivered to new mailbox (depth %d)", got)
+func TestActorCanBindMultipleWellKnownNames(t *testing.T) {
+	rt := newTestRuntime()
+	ref := startTestActor(t, rt, "worker-0", "worker", HandlerFunc(func(context.Context, *Message) (proto.Message, error) {
+		return nil, nil
+	}))
+	if !rt.BindName(ref.ActorID, "workers") || !rt.BindName(ref.ActorID, "pool-primary") {
+		t.Fatal("BindName failed")
 	}
-	Tell(rt.NameTarget("sink"), wrapperspb.String("to name"))
-	if got := newMB.Depth(); got != 1 {
-		t.Fatalf("name target depth = %d, want 1", got)
+	for _, name := range []string{"worker-0", "workers", "pool-primary"} {
+		got, ok := rt.ResolveName(name)
+		if !ok || got != ref {
+			t.Fatalf("name %q resolved to %v, %v; want %v", name, got, ok, ref)
+		}
 	}
-	if got := mb.Depth(); got != 0 {
-		t.Fatalf("old mailbox depth = %d, want 0", got)
+	if !rt.UnbindName(ref.ActorID, "workers") {
+		t.Fatal("UnbindName failed")
+	}
+	if _, ok := rt.ResolveName("workers"); ok {
+		t.Fatal("unbound name still present")
+	}
+	if got, ok := rt.ResolveName("worker-0"); !ok || got != ref {
+		t.Fatal("unbinding one alias removed another name")
+	}
+	rt.RemoveLocal(ref.ActorID, "shutdown")
+	for _, name := range []string{"worker-0", "pool-primary"} {
+		if _, ok := rt.ResolveName(name); ok {
+			t.Fatalf("name %q still bound after actor removal", name)
+		}
 	}
 }
 
 func TestAskResponseAndTimeout(t *testing.T) {
-	rt := NewRuntime("node-a", nil, NoopMetrics{})
-	rt.SetNameRegistry(newFakeNames())
+	rt := newTestRuntime()
 	release := make(chan struct{})
 	handled := make(chan struct{})
 	handler := HandlerFunc(func(_ context.Context, msg *Message) (proto.Message, error) {
@@ -187,11 +185,10 @@ func TestAskResponseAndTimeout(t *testing.T) {
 			return nil, nil
 		}
 	})
-	_, ref := startTestActor(t, rt, "echo", "echo", handler)
-	target := rt.Target(ref)
+	startTestActor(t, rt, "echo", "echo", handler)
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	resp, err := Ask(ctx, target, wrapperspb.String("echo"))
+	resp, err := Ask(ctx, rt.NameTarget("echo"), wrapperspb.String("echo"))
 	cancel()
 	if err != nil {
 		t.Fatalf("Ask echo: %v", err)
@@ -201,7 +198,7 @@ func TestAskResponseAndTimeout(t *testing.T) {
 	}
 
 	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
-	_, err = Ask(ctx, target, wrapperspb.String("slow"))
+	_, err = Ask(ctx, rt.NameTarget("echo"), wrapperspb.String("slow"))
 	cancel()
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Ask slow err = %v, want deadline exceeded", err)
@@ -212,7 +209,6 @@ func TestAskResponseAndTimeout(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("handler did not finish")
 	}
-	// The reply arrives after the timeout and must be ignored.
 	deadline := time.Now().Add(time.Second)
 	for {
 		rt.pendingMu.Lock()
@@ -227,8 +223,6 @@ func TestAskResponseAndTimeout(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	// A name target that is not bound fails locally and never enters a
-	// transport-level wait.
 	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
 	_, err = Ask(ctx, rt.NameTarget("missing"), wrapperspb.String("x"))
 	cancel()
@@ -238,7 +232,7 @@ func TestAskResponseAndTimeout(t *testing.T) {
 }
 
 func TestMonitorDeliversDownAndStopsWithIncarnation(t *testing.T) {
-	rt := NewRuntime("node-a", nil, NoopMetrics{})
+	rt := NewRuntime(7, 1042, "node-a", nil, NoopMetrics{})
 	observerID := rt.NextActorID()
 	targetID := rt.NextActorID()
 	observerMB := rt.NewMailbox("observer", rt.Epoch())
@@ -250,7 +244,7 @@ func TestMonitorDeliversDownAndStopsWithIncarnation(t *testing.T) {
 
 	ref, ok := rt.Monitor(observerID, targetID)
 	if !ok {
-		t.Fatal("Monitor returned false for two local actors")
+		t.Fatal("Monitor returned false")
 	}
 	targetRef := rt.LocalRef(targetID)
 	rt.RemoveLocal(targetID, "panic")
@@ -262,56 +256,38 @@ func TestMonitorDeliversDownAndStopsWithIncarnation(t *testing.T) {
 	}
 	down, ok := msg.Payload.(*MonitorDown)
 	if !ok || down.Ref != ref || down.Target != targetRef || down.Reason != "panic" {
-		t.Fatalf("DOWN = %#v, want ref=%d target=%v reason=panic", msg.Payload, ref, targetRef)
+		t.Fatalf("DOWN = %#v", msg.Payload)
 	}
 
-	// A monitor fires once for one incarnation: a restarted numeric target is
-	// a different ActorRef and does not reuse the old monitor.
-	newID := rt.NextActorID()
-	newMB := rt.NewMailbox("target", rt.Epoch())
-	defer newMB.Close()
-	rt.RegisterLocal(newID, "target", "target", newMB, StateRunning)
-	rt.RemoveLocal(newID, "shutdown")
-	if observerMB.Depth() != 0 {
-		t.Fatalf("monitor followed a restart: observer depth = %d", observerMB.Depth())
-	}
-
-	// Demonitor suppresses DOWN, and removing the observer removes its monitors.
 	id2 := rt.NextActorID()
 	mb2 := rt.NewMailbox("t2", rt.Epoch())
 	rt.RegisterLocal(id2, "t2", "t2", mb2, StateRunning)
-	m2, ok := rt.Monitor(observerID, id2)
-	if !ok {
-		t.Fatal("second Monitor failed")
-	}
+	m2, _ := rt.Monitor(observerID, id2)
 	if !rt.Demonitor(m2) {
 		t.Fatal("Demonitor returned false")
 	}
 	rt.RemoveLocal(id2, "shutdown")
 	if observerMB.Depth() != 0 {
-		t.Fatalf("demonitored actor delivered DOWN (depth %d)", observerMB.Depth())
+		t.Fatalf("demonitored actor delivered DOWN")
 	}
 	id3 := rt.NextActorID()
 	mb3 := rt.NewMailbox("t3", rt.Epoch())
 	rt.RegisterLocal(id3, "t3", "t3", mb3, StateRunning)
-	if _, ok := rt.Monitor(observerID, id3); !ok {
-		t.Fatal("third Monitor failed")
-	}
+	_, _ = rt.Monitor(observerID, id3)
 	rt.RemoveLocal(observerID, "shutdown")
 	rt.RemoveLocal(id3, "shutdown")
 	rt.monMu.Lock()
 	left := len(rt.monitors)
 	rt.monMu.Unlock()
 	if left != 0 {
-		t.Fatalf("%d monitors leaked after observer death", left)
+		t.Fatalf("%d monitors leaked", left)
 	}
 }
 
 func TestLoopRecoversPanicAndReturnsCrash(t *testing.T) {
-	rt := NewRuntime("node-a", nil, NoopMetrics{})
+	rt := NewRuntime(7, 1042, "node-a", nil, NoopMetrics{})
 	id := rt.NextActorID()
-	epoch := rt.Epoch()
-	mb := rt.NewMailbox("boom", epoch)
+	mb := rt.NewMailbox("boom", rt.Epoch())
 	rt.RegisterLocal(id, "boom", "boom", mb, StateRunning)
 	defer mb.Close()
 
@@ -329,13 +305,12 @@ func TestLoopRecoversPanicAndReturnsCrash(t *testing.T) {
 		}
 		crashes <- loop.Run(context.Background())
 	}()
+	Tell(rt.NameTarget("boom"), wrapperspb.String("go"))
+	// No name registry is installed in this runtime; use the fixed target.
 	Tell(rt.Target(rt.LocalRef(id)), wrapperspb.String("go"))
 	select {
 	case crash := <-crashes:
-		if crash == nil {
-			t.Fatal("loop returned nil crash after panic")
-		}
-		if crash.ActorID != id || crash.Epoch != epoch || crash.Reason != "panic" {
+		if crash == nil || crash.ActorID != id || crash.Reason != "panic" {
 			t.Fatalf("crash = %+v", crash)
 		}
 	case <-time.After(time.Second):

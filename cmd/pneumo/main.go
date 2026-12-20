@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"pneumo/examples/pipeline"
 	"pneumo/pkg/actor"
 	"pneumo/pkg/observability"
+	towerpb "pneumo/pkg/pb/tower"
 	"pneumo/pkg/registry"
 	"pneumo/pkg/tower"
 	"pneumo/pkg/transport"
@@ -49,7 +51,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   pneumo up -c <config.toml>
-  pneumo tree [--addr <node_transport_addr>]`)
+  pneumo tree [--redis redis://127.0.0.1:6379] [--node <node_id>]`)
 }
 
 func runUp(args []string) error {
@@ -69,24 +71,35 @@ func runUp(args []string) error {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
+	realm, err := transport.RedisRealmFromIdentity(cfg.RedisIdentity)
+	if err != nil {
+		return err
+	}
+	nodeInstance := transport.RandomNodeInstanceID()
 	metrics := observability.NewMetrics(cfg.NodeID)
-	nameRegistry := registry.NewService()
-	defer nameRegistry.Close()
-	tr, err := transport.NewQUIC(transport.QUICConfig{
-		NodeID:     cfg.NodeID,
-		ListenAddr: cfg.ListenAddr,
-		Peers:      cfg.PeerMap(),
-		TLS: transport.TLSFiles{
-			CertFile: cfg.TLS.CertFile,
-			KeyFile:  cfg.TLS.KeyFile,
-			CAFile:   cfg.TLS.CAFile,
-		},
-		Logger: logger,
+	tr, err := transport.NewRedis(transport.RedisConfig{
+		URL:          cfg.RedisURL,
+		Identity:     cfg.RedisIdentity,
+		Realm:        realm,
+		NodeInstance: nodeInstance,
+		NodeAlias:    cfg.NodeID,
+		Peers:        cfg.PeerURLs(),
+		Seeds:        cfg.DiscoverySeeds,
+		Logger:       logger,
 	})
 	if err != nil {
 		return err
 	}
-	rt := actor.NewRuntime(cfg.NodeID, tr, metrics)
+	transportCtx, stopTransport := context.WithCancel(context.Background())
+	defer stopTransport()
+	if err := tr.Start(transportCtx); err != nil {
+		return err
+	}
+	defer tr.Close()
+
+	rt := actor.NewRuntime(realm, nodeInstance, cfg.NodeID, tr, metrics)
+	nameRegistry := registry.NewService(rt)
+	defer nameRegistry.Close()
 	rt.SetNameRegistry(nameRegistry)
 	bus := observability.NewEventBus()
 	tw, err := tower.New(tower.Options{
@@ -100,13 +113,6 @@ func runUp(args []string) error {
 	if err != nil {
 		return err
 	}
-
-	transportCtx, stopTransport := context.WithCancel(context.Background())
-	defer stopTransport()
-	if err := tr.Start(transportCtx); err != nil {
-		return err
-	}
-	defer tr.Close()
 
 	metricsLn, err := net.Listen("tcp", cfg.MetricsAddr)
 	if err != nil {
@@ -129,7 +135,10 @@ func runUp(args []string) error {
 
 	logger.Info("pneumo node starting",
 		"node_id", cfg.NodeID,
-		"quic", cfg.ListenAddr,
+		"node_instance_id", nodeInstance,
+		"realm_id", fmt.Sprintf("%016x", realm),
+		"redis", cfg.RedisURL,
+		"redis_identity", cfg.RedisIdentity,
 		"metrics", cfg.MetricsAddr,
 		"config", *configPath,
 	)
@@ -142,35 +151,59 @@ func runUp(args []string) error {
 
 func runTree(args []string) error {
 	fs := flag.NewFlagSet("tree", flag.ContinueOnError)
-	addr := fs.String("addr", tower.DefaultListenAddr, "node actor transport address")
+	redisURL := fs.String("redis", transport.DefaultRedisURL, "Redis URL of the Tower realm")
+	nodeAlias := fs.String("node", "", "node alias to query (default: all registered nodes)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	resp, err := tower.GetTree(ctx, *addr)
-	if err != nil {
-		return err
-	}
 
-	fmt.Printf("node %s\n", resp.NodeId)
+	var aliases []string
+	if *nodeAlias != "" {
+		aliases = []string{*nodeAlias}
+	} else {
+		nodes, err := tower.ListNodes(ctx, *redisURL)
+		if err != nil {
+			return err
+		}
+		if len(nodes) == 0 {
+			return errors.New("tree: no nodes registered in this Redis realm")
+		}
+		for alias := range nodes {
+			aliases = append(aliases, alias)
+		}
+		sort.Strings(aliases)
+	}
+	for _, alias := range aliases {
+		resp, err := tower.GetTree(ctx, *redisURL, alias)
+		if err != nil {
+			return fmt.Errorf("tree %s: %w", alias, err)
+		}
+		printTree(resp)
+	}
+	return nil
+}
+
+func printTree(resp *towerpb.GetTreeResponse) {
+	fmt.Printf("node %s\n", resp.GetNodeId())
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "APP\tSUPERVISOR\tACTOR\tMAILBOX_ID\tTYPE\tSTATE\tEPOCH\tDEPTH\tRESTARTS")
+	fmt.Fprintln(w, "APP\tSUPERVISOR\tACTOR\tMAILBOX_ID\tTYPE\tSTATE\tNODE_INSTANCE\tDEPTH\tRESTARTS")
 	lastApp := ""
 	lastSupervisor := ""
-	for _, a := range resp.Actors {
-		app := a.ApplicationId
-		sup := a.SupervisorId
+	for _, a := range resp.GetActors() {
+		app := a.GetApplicationId()
+		sup := a.GetSupervisorId()
 		if app == lastApp {
 			app = ""
 			if sup == lastSupervisor {
 				sup = ""
 			}
 		}
-		lastApp = a.ApplicationId
-		lastSupervisor = a.SupervisorId
-		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%d\t%d\t%d\n",
-			app, sup, a.ActorName, a.ActorId, a.ActorType, a.State, a.Epoch, a.MailboxDepth, a.Restarts)
+		lastApp = a.GetApplicationId()
+		lastSupervisor = a.GetSupervisorId()
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%016x\t%d\t%d\n",
+			app, sup, a.GetActorName(), a.GetActorId(), a.GetActorType(), a.GetState(), a.GetNodeInstanceId(), a.GetMailboxDepth(), a.GetRestarts())
 	}
-	return w.Flush()
+	_ = w.Flush()
 }
