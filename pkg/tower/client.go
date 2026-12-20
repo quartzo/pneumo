@@ -65,9 +65,9 @@ func newClientNode(redisURL string, onMessage func(*actor.Message)) (*clientNode
 		ActorType: "observer",
 		NodeID:    "cli",
 		Mailbox:   mb,
-		Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) (proto.Message, error) {
+		Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
 			onMessage(msg)
-			return nil, nil
+			return nil
 		}),
 		Metrics: actor.NoopMetrics{},
 	}
@@ -224,18 +224,11 @@ func WatchEvents(ctx context.Context, redisURL, nodeAlias string, handle func(*t
 
 // ---- Tower controller client ------------------------------------------------
 
-// AskController sends a management request to the realm Tower controller as an
-// ordinary actor Ask. The controller is the reserved realm system mailbox
-// (realm, 0, SystemTowerControllerActorID); any actor runtime in the realm can
-// use it to start/stop nodes or change persistent policy.
-func AskController(ctx context.Context, rt *actor.Runtime, req proto.Message) (proto.Message, error) {
-	if rt == nil {
-		return nil, fmt.Errorf("tower: runtime is required")
-	}
-	return actor.Ask(ctx, rt.Target(actor.SystemControllerRef(rt.Realm())), req)
-}
-
-func adminAsk(ctx context.Context, redisURL, identity string, req proto.Message) (proto.Message, error) {
+// adminCall sends a nodecontrol request with an explicit ReplyTarget pointing
+// to a temporary local mailbox, then waits for the controller response sent
+// via ordinary Tell. Request/reply metadata lives in the nodecontrol protocol,
+// not in the transport envelope.
+func adminCall(ctx context.Context, redisURL, identity string, build func(*nodecontrolpb.ReplyTarget) proto.Message) (proto.Message, error) {
 	if redisURL == "" {
 		redisURL = transport.DefaultRedisURL
 	}
@@ -257,14 +250,27 @@ func adminAsk(ctx context.Context, redisURL, identity string, req proto.Message)
 	if err != nil {
 		return nil, err
 	}
-	baseCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
 	if err := tr.Start(baseCtx); err != nil {
 		return nil, err
 	}
 	defer tr.Close()
 	rt := actor.NewRuntime(realm, nodeInstance, "cli-admin", tr, actor.NoopMetrics{})
-	return AskController(ctx, rt, req)
+	replyID := rt.NextActorID()
+	replyMB := rt.NewMailbox("admin-reply", rt.Epoch())
+	rt.RegisterLocal(replyID, "", "admin-reply", replyMB, actor.StateRunning)
+	defer func() {
+		replyMB.Close()
+		rt.RemoveLocal(replyID, "admin")
+	}()
+	req := build(&nodecontrolpb.ReplyTarget{Realm: realm, Node: nodeInstance, Actor: uint64(replyID)})
+	actor.Tell(rt.Target(actor.SystemControllerRef(realm)), req)
+	msg, err := replyMB.Dequeue(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return msg.Payload.(proto.Message), nil
 }
 
 // NodeLaunchOptions are optional ad-hoc overrides applied over the node TOML.
@@ -284,10 +290,15 @@ func StartNodeAdHoc(ctx context.Context, cfg *Config, configTOML string) (*nodec
 // StartNodeAdHocWithOptions is StartNodeAdHoc with per-launch workdir/env
 // overrides.
 func StartNodeAdHocWithOptions(ctx context.Context, cfg *Config, configTOML string, opts NodeLaunchOptions) (*nodecontrolpb.StartNodeResponse, error) {
-	msg, err := adminAsk(ctx, cfg.RedisURL, cfg.RedisIdentity, &nodecontrolpb.StartNodeRequest{
-		ConfigToml: configTOML,
-		WorkDir:    opts.WorkDir,
-		Env:        opts.Env,
+	msg, err := adminCall(ctx, cfg.RedisURL, cfg.RedisIdentity, func(reply *nodecontrolpb.ReplyTarget) proto.Message {
+		return &nodecontrolpb.StartNodeRequest{
+			ConfigToml: configTOML,
+			WorkDir:    opts.WorkDir,
+			Env:        opts.Env,
+			User:       opts.User,
+			Group:      opts.Group,
+			ReplyTo:    reply,
+		}
 	})
 	if err != nil {
 		return nil, err
@@ -300,7 +311,9 @@ func StartNodeAdHocWithOptions(ctx context.Context, cfg *Config, configTOML stri
 }
 
 func StopNodeAdHoc(ctx context.Context, redisURL, identity, alias string) (*nodecontrolpb.StopNodeResponse, error) {
-	msg, err := adminAsk(ctx, redisURL, identity, &nodecontrolpb.StopNodeRequest{NodeId: alias})
+	msg, err := adminCall(ctx, redisURL, identity, func(reply *nodecontrolpb.ReplyTarget) proto.Message {
+		return &nodecontrolpb.StopNodeRequest{NodeId: alias, ReplyTo: reply}
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +326,9 @@ func StopNodeAdHoc(ctx context.Context, redisURL, identity, alias string) (*node
 
 // StartNode asks the Tower to start a node from its stored policy by alias.
 func StartNode(ctx context.Context, redisURL, identity, nodeID string) (*nodecontrolpb.StartNodeResponse, error) {
-	msg, err := adminAsk(ctx, redisURL, identity, &nodecontrolpb.StartNodeRequest{NodeId: nodeID})
+	msg, err := adminCall(ctx, redisURL, identity, func(reply *nodecontrolpb.ReplyTarget) proto.Message {
+		return &nodecontrolpb.StartNodeRequest{NodeId: nodeID, ReplyTo: reply}
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -348,21 +363,23 @@ func EnableNode(ctx context.Context, redisURL, identity, nodeID, configTOML stri
 
 // EnableNodePolicy is EnableNode with explicit restart policy configuration.
 func EnableNodePolicy(ctx context.Context, redisURL, identity, nodeID, configTOML string, policy NodePolicy, startNow bool) (*nodecontrolpb.PolicyResponse, error) {
-	req := &nodecontrolpb.EnableNodeRequest{
-		NodeId:       nodeID,
-		ConfigToml:   configTOML,
-		StartNow:     startNow,
-		Restart:      policy.Restart,
-		MaxRestarts:  policy.MaxRestarts,
-		WindowMs:     policy.Window.Milliseconds(),
-		BackoffMs:    policy.Backoff.Milliseconds(),
-		MaxBackoffMs: policy.MaxBackoff.Milliseconds(),
-		WorkDir:      policy.WorkDir,
-		Env:          policy.Env,
-		User:         policy.User,
-		Group:        policy.Group,
-	}
-	msg, err := adminAsk(ctx, redisURL, identity, req)
+	msg, err := adminCall(ctx, redisURL, identity, func(reply *nodecontrolpb.ReplyTarget) proto.Message {
+		return &nodecontrolpb.EnableNodeRequest{
+			NodeId:       nodeID,
+			ConfigToml:   configTOML,
+			StartNow:     startNow,
+			Restart:      policy.Restart,
+			MaxRestarts:  policy.MaxRestarts,
+			WindowMs:     policy.Window.Milliseconds(),
+			BackoffMs:    policy.Backoff.Milliseconds(),
+			MaxBackoffMs: policy.MaxBackoff.Milliseconds(),
+			WorkDir:      policy.WorkDir,
+			Env:          policy.Env,
+			User:         policy.User,
+			Group:        policy.Group,
+			ReplyTo:      reply,
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -376,8 +393,10 @@ func EnableNodePolicy(ctx context.Context, redisURL, identity, nodeID, configTOM
 // DisableNode persists the disabled policy for a node. stopNow stops a
 // running node immediately.
 func DisableNode(ctx context.Context, redisURL, identity, nodeID string, stopNow bool) (*nodecontrolpb.PolicyResponse, error) {
-	msg, err := adminAsk(ctx, redisURL, identity, &nodecontrolpb.DisableNodeRequest{
-		NodeId: nodeID, StopNow: stopNow,
+	msg, err := adminCall(ctx, redisURL, identity, func(reply *nodecontrolpb.ReplyTarget) proto.Message {
+		return &nodecontrolpb.DisableNodeRequest{
+			NodeId: nodeID, StopNow: stopNow, ReplyTo: reply,
+		}
 	})
 	if err != nil {
 		return nil, err
@@ -390,7 +409,9 @@ func DisableNode(ctx context.Context, redisURL, identity, nodeID string, stopNow
 }
 
 func ListControllerNodes(ctx context.Context, redisURL, identity string) (*nodecontrolpb.ListNodeStatusesResponse, error) {
-	msg, err := adminAsk(ctx, redisURL, identity, &nodecontrolpb.ListNodeStatusesRequest{})
+	msg, err := adminCall(ctx, redisURL, identity, func(reply *nodecontrolpb.ReplyTarget) proto.Message {
+		return &nodecontrolpb.ListNodeStatusesRequest{ReplyTo: reply}
+	})
 	if err != nil {
 		return nil, err
 	}

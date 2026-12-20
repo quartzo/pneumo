@@ -3,8 +3,6 @@ package tower
 import (
 	"context"
 
-	"google.golang.org/protobuf/proto"
-
 	"pneumo/pkg/actor"
 	towerpb "pneumo/pkg/pb/tower"
 )
@@ -58,12 +56,12 @@ func (t *Tower) stopAPIActor() {
 	})
 }
 
-func (t *Tower) handleTowerMessage(_ context.Context, msg *actor.Message) (proto.Message, error) {
+func (t *Tower) handleTowerMessage(_ context.Context, msg *actor.Message) error {
 	switch payload := msg.Payload.(type) {
 	case *towerpb.GetTreeRequest:
 		ref, ok := actorRefFromAddress(payload.GetReplyTo())
 		if !ok {
-			return nil, nil
+			return nil
 		}
 		resp := t.treeResponse()
 		resp.CorrelationId = payload.GetCorrelationId()
@@ -85,7 +83,7 @@ func (t *Tower) handleTowerMessage(_ context.Context, msg *actor.Message) (proto
 		}
 
 	}
-	return nil, nil
+	return nil
 }
 
 // enqueueTowerEvent delivers a lifecycle event to the Tower actor mailbox.

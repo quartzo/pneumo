@@ -4,6 +4,15 @@ package pneumo.nodecontrol.v1;
 
 option go_package = "pneumo/pkg/pb/nodecontrol;nodecontrolpb";
 
+// ReplyTarget is embedded in requests that expect a response. The controller
+// sends the response via ordinary Tell to this mailbox; there is no generic
+// request/reply metadata in the transport envelope.
+message ReplyTarget {
+  uint64 realm = 1;
+  uint64 node = 2;
+  uint64 actor = 3;
+}
+
 // Requests handled by the realm Tower controller at the reserved system
 // mailbox (realm, 0, SystemTowerControllerActorID).
 message StartNodeRequest {
@@ -14,6 +23,7 @@ message StartNodeRequest {
   map<string, string> env = 4;
   string user = 5;
   string group = 6;
+  ReplyTarget reply_to = 7;
 }
 
 message StartNodeResponse {
@@ -25,6 +35,7 @@ message StartNodeResponse {
 
 message StopNodeRequest {
   string node_id = 1;
+  ReplyTarget reply_to = 2;
 }
 
 message StopNodeResponse {
@@ -48,11 +59,13 @@ message EnableNodeRequest {
   map<string, string> env = 10;
   string user = 11;
   string group = 12;
+  ReplyTarget reply_to = 13;
 }
 
 message DisableNodeRequest {
   string node_id = 1;
   bool stop_now = 2;
+  ReplyTarget reply_to = 3;
 }
 
 message PolicyResponse {
@@ -62,7 +75,9 @@ message PolicyResponse {
   string error = 4;
 }
 
-message ListNodeStatusesRequest {}
+message ListNodeStatusesRequest {
+  ReplyTarget reply_to = 1;
+}
 
 message NodeStatus {
   string node_id = 1;

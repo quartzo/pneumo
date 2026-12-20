@@ -247,12 +247,12 @@ func validateSpec(spec *Spec) error {
 	return nil
 }
 
-func (s *Supervisor) handle(_ context.Context, msg *actor.Message) (proto.Message, error) {
+func (s *Supervisor) handle(_ context.Context, msg *actor.Message) error {
 	switch cmd := msg.Payload.(type) {
 	case *startCmd:
 		if s.started {
 			cmd.done <- fmt.Errorf("supervisor %s already started", s.id)
-			return nil, nil
+			return nil
 		}
 		err := s.boot(cmd.ctx)
 		if err != nil {
@@ -270,7 +270,7 @@ func (s *Supervisor) handle(_ context.Context, msg *actor.Message) (proto.Messag
 			s.onDown(cmd)
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 func (s *Supervisor) boot(ctx context.Context) error {
@@ -340,6 +340,9 @@ func (s *Supervisor) startActorChild(child *childState) error {
 		Deps:      spec.Deps,
 		WorkDir:   s.opts.WorkDir,
 		Env:       cloneEnv(s.opts.Env),
+		Tell: func(ref actor.ActorRef, msg proto.Message) {
+			actor.Tell(rt.Target(ref), msg)
+		},
 	})
 	if err == nil && def.Handler == nil {
 		err = fmt.Errorf("factory returned no handler")
@@ -374,7 +377,6 @@ func (s *Supervisor) startActorChild(child *childState) error {
 		Mailbox:   mb,
 		Handler:   def.Handler,
 		Metrics:   s.opts.Metrics,
-		Reply:     rt.SendReply,
 	}
 	go func() {
 		crash := loop.Run(actorCtx)

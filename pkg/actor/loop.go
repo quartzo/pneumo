@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"runtime/debug"
 	"time"
-
-	"google.golang.org/protobuf/proto"
 )
 
 // Crash describes a recovered panic that ended an actor loop.
@@ -32,7 +30,6 @@ type Loop struct {
 	Mailbox   *Mailbox
 	Handler   Handler
 	Metrics   Metrics
-	Reply     func(req *Message, resp proto.Message)
 }
 
 func (l *Loop) Run(ctx context.Context) *Crash {
@@ -66,15 +63,7 @@ func (l *Loop) process(ctx context.Context, msg *Message) (crash *Crash) {
 		}
 	}()
 
-	handlerCtx := WithSender(ctx, msg.Sender.ActorID)
-	resp, err := l.Handler.Handle(handlerCtx, msg)
-	if err != nil {
-		// A handler error is an application result, not a crash: no reply is
-		// sent and an Ask caller observes only its own timeout.
-		return nil
-	}
-	if resp != nil && msg.CorrelationID != "" && !msg.ReplyTo.IsZero() && l.Reply != nil {
-		l.Reply(msg, resp)
-	}
+	// A handler error is an application result, not a crash.
+	_ = l.Handler.Handle(ctx, msg)
 	return nil
 }

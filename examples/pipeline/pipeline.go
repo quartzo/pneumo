@@ -89,7 +89,7 @@ func newSource(bc actor.BuildContext) (actor.Definition, error) {
 		log:      slog.Default().With("actor_name", bc.ActorName, "actor_type", "source"),
 	}
 	return actor.Definition{
-		Handler: actor.HandlerFunc(func(context.Context, *actor.Message) (proto.Message, error) { return nil, nil }),
+		Handler: actor.HandlerFunc(func(context.Context, *actor.Message) error { return nil }),
 		Init:    s.init,
 		Stop:    s.stop,
 	}, nil
@@ -126,7 +126,7 @@ func (s *source) run(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		pipelinepb.NewRouterRef(target).WithSender(s.actorID).TellRoute(&pipelinepb.TaskEvent{
+		pipelinepb.NewRouterRef(target).TellRoute(&pipelinepb.TaskEvent{
 			Id:          fmt.Sprintf("task-%06d", i),
 			Payload:     []byte("pipeline-payload"),
 			ShouldPanic: shouldPanic,
@@ -172,7 +172,7 @@ func (r *router) Route(ctx context.Context, msg *pipelinepb.TaskEvent) error {
 	if !ok {
 		return nil
 	}
-	pipelinepb.NewWorkerRef(target).WithSender(r.actorID).TellHandle(msg)
+	pipelinepb.NewWorkerRef(target).TellHandle(msg)
 	return nil
 }
 
@@ -200,7 +200,7 @@ func (w *worker) Handle(ctx context.Context, msg *pipelinepb.TaskEvent) error {
 	if !ok {
 		return nil
 	}
-	pipelinepb.NewAggregatorRef(target).WithSender(w.actorID).TellRecord(&pipelinepb.TaskResult{
+	pipelinepb.NewAggregatorRef(target).TellRecord(&pipelinepb.TaskResult{
 		Id:       msg.Id,
 		WorkerId: w.id,
 		Status:   "ok",
@@ -225,6 +225,8 @@ type aggregator struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	done   chan struct{}
+
+	tell func(actor.ActorRef, proto.Message)
 }
 
 func newAggregator(bc actor.BuildContext) (actor.Definition, error) {
@@ -243,6 +245,7 @@ func newAggregator(bc actor.BuildContext) (actor.Definition, error) {
 		id:       bc.ActorName,
 		interval: interval,
 		log:      slog.Default().With("actor_name", bc.ActorName, "actor_type", "aggregator"),
+		tell:     bc.Tell,
 	}
 	return actor.Definition{
 		Handler: pipelinepb.NewAggregatorServer(a),
@@ -287,11 +290,19 @@ func (a *aggregator) Record(_ context.Context, _ *pipelinepb.TaskResult) error {
 	return nil
 }
 
-func (a *aggregator) Snapshot(context.Context, *pipelinepb.StatsRequest) (*pipelinepb.StatsSnapshot, error) {
-	return &pipelinepb.StatsSnapshot{
+func (a *aggregator) Snapshot(_ context.Context, req *pipelinepb.StatsRequest) error {
+	if req.GetReplyActor() == 0 || a.tell == nil {
+		return nil
+	}
+	a.tell(actor.ActorRef{
+		Realm:   req.GetReplyRealm(),
+		Node:    req.GetReplyNode(),
+		ActorID: actor.ActorID(req.GetReplyActor()),
+	}, &pipelinepb.StatsSnapshot{
 		Received:  a.received.Load(),
 		Completed: a.completed.Load(),
-	}, nil
+	})
+	return nil
 }
 
 func (a *aggregator) stop(ctx context.Context) error {

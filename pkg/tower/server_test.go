@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"pneumo/pkg/actor"
@@ -70,11 +69,11 @@ node = "n1"
 	factories := map[string]actor.Factory{
 		"probe": func(actor.BuildContext) (actor.Definition, error) {
 			return actor.Definition{
-				Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) (proto.Message, error) {
+				Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
 					if v, ok := msg.Payload.(*wrapperspb.StringValue); ok && v.GetValue() == "panic" {
 						panic("boom")
 					}
-					return nil, nil
+					return nil
 				}),
 			}, nil
 		},

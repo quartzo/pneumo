@@ -48,12 +48,8 @@ func generateFile(gen *protogen.Plugin, file *protogen.File) error {
 
 	ctxType := q(out, "context", "Context")
 	fmtErrorf := q(out, "fmt", "Errorf")
-	protoMessage := q(out, "google.golang.org/protobuf/proto", "Message")
 	actorTarget := q(out, actorImport, "Target")
 	actorMessage := q(out, actorImport, "Message")
-	actorTellFrom := q(out, actorImport, "TellFrom")
-	actorID := q(out, actorImport, "ActorID")
-	actorAsk := q(out, actorImport, "Ask")
 	unknownMessage := q(out, actorImport, "ErrUnknownMessage")
 
 	for _, service := range file.Services {
@@ -80,12 +76,7 @@ func generateFile(gen *protogen.Plugin, file *protogen.File) error {
 		out.P("type ", handler, " interface {")
 		for _, method := range service.Methods {
 			in := "*" + out.QualifiedGoIdent(method.Input.GoIdent)
-			if isEmpty(method) {
-				out.P(method.GoName, "(", ctxType, ", ", in, ") error")
-			} else {
-				o := "*" + out.QualifiedGoIdent(method.Output.GoIdent)
-				out.P(method.GoName, "(", ctxType, ", ", in, ") (", o, ", error)")
-			}
+			out.P(method.GoName, "(", ctxType, ", ", in, ") error")
 		}
 		out.P("}")
 		out.P()
@@ -95,7 +86,7 @@ func generateFile(gen *protogen.Plugin, file *protogen.File) error {
 		out.P()
 		out.P("func New", server, "(impl ", handler, ") *", server, " { return &", server, "{impl: impl} }")
 		out.P()
-		out.P("func (s *", server, ") Handle(ctx ", ctxType, ", msg *", actorMessage, ") (", protoMessage, ", error) {")
+		out.P("func (s *", server, ") Handle(ctx ", ctxType, ", msg *", actorMessage, ") error {")
 		out.P("switch msg.Type {")
 		for _, method := range service.Methods {
 			inputIdent := out.QualifiedGoIdent(method.Input.GoIdent)
@@ -103,43 +94,25 @@ func generateFile(gen *protogen.Plugin, file *protogen.File) error {
 			out.P("case ", msgType, ":")
 			out.P("req, ok := msg.Payload.(*", inputIdent, ")")
 			out.P("if !ok {")
-			out.P("return nil, ", fmtErrorf, "(", strconv.Quote(service.GoName+"."+method.GoName+": unexpected payload type %s"), ", msg.Type)")
+			out.P("return ", fmtErrorf, "(", strconv.Quote(service.GoName+"."+method.GoName+": unexpected payload type %s"), ", msg.Type)")
 			out.P("}")
-			if isEmpty(method) {
-				out.P("return nil, s.impl.", method.GoName, "(ctx, req)")
-			} else {
-				out.P("return s.impl.", method.GoName, "(ctx, req)")
-			}
+			out.P("return s.impl.", method.GoName, "(ctx, req)")
 		}
 		out.P("default:")
-		out.P("return nil, ", unknownMessage)
+		out.P("return ", unknownMessage)
 		out.P("}")
 		out.P("}")
 		out.P()
 
 		out.P("// ", ref, " is the typed client for a ", service.Desc.Name(), " actor. Its Target is either a fixed ActorRef or a well-known name resolved by the registry.")
-		out.P("type ", ref, " struct{ sender ", actorID, "; target ", actorTarget, " }")
+		out.P("type ", ref, " struct{ target ", actorTarget, " }")
 		out.P()
 		out.P("func New", ref, "(target ", actorTarget, ") *", ref, " { return &", ref, "{target: target} }")
-		out.P()
-		out.P("func (r *", ref, ") WithSender(sender ", actorID, ") *", ref, " { return &", ref, "{sender: sender, target: r.target} }")
 		out.P()
 		for _, method := range service.Methods {
 			in := "*" + out.QualifiedGoIdent(method.Input.GoIdent)
 			out.P("func (r *", ref, ") Tell", method.GoName, "(msg ", in, ") {")
-			out.P(actorTellFrom, "(r.sender, r.target, msg)")
-			out.P("}")
-			out.P()
-			if isEmpty(method) {
-				continue
-			}
-			outIdent := out.QualifiedGoIdent(method.Output.GoIdent)
-			out.P("func (r *", ref, ") Ask", method.GoName, "(ctx ", ctxType, ", msg ", in, ") (*", outIdent, ", error) {")
-			out.P("m, err := ", actorAsk, "(ctx, r.target, msg)")
-			out.P("if err != nil { return nil, err }")
-			out.P("resp, ok := m.(*", outIdent, ")")
-			out.P("if !ok { return nil, ", fmtErrorf, "(", strconv.Quote("unexpected response type %T"), ", m) }")
-			out.P("return resp, nil")
+			out.P("actor.Tell(r.target, msg)")
 			out.P("}")
 			out.P()
 		}

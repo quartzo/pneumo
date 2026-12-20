@@ -6,7 +6,6 @@ package pipelinepb
 import (
 	context "context"
 	fmt "fmt"
-	proto "google.golang.org/protobuf/proto"
 	actor "pneumo/pkg/actor"
 )
 
@@ -20,33 +19,26 @@ type RouterServer struct{ impl RouterHandler }
 
 func NewRouterServer(impl RouterHandler) *RouterServer { return &RouterServer{impl: impl} }
 
-func (s *RouterServer) Handle(ctx context.Context, msg *actor.Message) (proto.Message, error) {
+func (s *RouterServer) Handle(ctx context.Context, msg *actor.Message) error {
 	switch msg.Type {
 	case "pneumo.pipeline.v1.TaskEvent":
 		req, ok := msg.Payload.(*TaskEvent)
 		if !ok {
-			return nil, fmt.Errorf("Router.Route: unexpected payload type %s", msg.Type)
+			return fmt.Errorf("Router.Route: unexpected payload type %s", msg.Type)
 		}
-		return nil, s.impl.Route(ctx, req)
+		return s.impl.Route(ctx, req)
 	default:
-		return nil, actor.ErrUnknownMessage
+		return actor.ErrUnknownMessage
 	}
 }
 
 // RouterRef is the typed client for a Router actor. Its Target is either a fixed ActorRef or a well-known name resolved by the registry.
-type RouterRef struct {
-	sender actor.ActorID
-	target actor.Target
-}
+type RouterRef struct{ target actor.Target }
 
 func NewRouterRef(target actor.Target) *RouterRef { return &RouterRef{target: target} }
 
-func (r *RouterRef) WithSender(sender actor.ActorID) *RouterRef {
-	return &RouterRef{sender: sender, target: r.target}
-}
-
 func (r *RouterRef) TellRoute(msg *TaskEvent) {
-	actor.TellFrom(r.sender, r.target, msg)
+	actor.Tell(r.target, msg)
 }
 
 // WorkerHandler is implemented by the actor type behind the Worker contract.
@@ -59,39 +51,32 @@ type WorkerServer struct{ impl WorkerHandler }
 
 func NewWorkerServer(impl WorkerHandler) *WorkerServer { return &WorkerServer{impl: impl} }
 
-func (s *WorkerServer) Handle(ctx context.Context, msg *actor.Message) (proto.Message, error) {
+func (s *WorkerServer) Handle(ctx context.Context, msg *actor.Message) error {
 	switch msg.Type {
 	case "pneumo.pipeline.v1.TaskEvent":
 		req, ok := msg.Payload.(*TaskEvent)
 		if !ok {
-			return nil, fmt.Errorf("Worker.Handle: unexpected payload type %s", msg.Type)
+			return fmt.Errorf("Worker.Handle: unexpected payload type %s", msg.Type)
 		}
-		return nil, s.impl.Handle(ctx, req)
+		return s.impl.Handle(ctx, req)
 	default:
-		return nil, actor.ErrUnknownMessage
+		return actor.ErrUnknownMessage
 	}
 }
 
 // WorkerRef is the typed client for a Worker actor. Its Target is either a fixed ActorRef or a well-known name resolved by the registry.
-type WorkerRef struct {
-	sender actor.ActorID
-	target actor.Target
-}
+type WorkerRef struct{ target actor.Target }
 
 func NewWorkerRef(target actor.Target) *WorkerRef { return &WorkerRef{target: target} }
 
-func (r *WorkerRef) WithSender(sender actor.ActorID) *WorkerRef {
-	return &WorkerRef{sender: sender, target: r.target}
-}
-
 func (r *WorkerRef) TellHandle(msg *TaskEvent) {
-	actor.TellFrom(r.sender, r.target, msg)
+	actor.Tell(r.target, msg)
 }
 
 // AggregatorHandler is implemented by the actor type behind the Aggregator contract.
 type AggregatorHandler interface {
 	Record(context.Context, *TaskResult) error
-	Snapshot(context.Context, *StatsRequest) (*StatsSnapshot, error)
+	Snapshot(context.Context, *StatsRequest) error
 }
 
 // AggregatorServer adapts protobuf deliveries to AggregatorHandler.
@@ -101,53 +86,34 @@ func NewAggregatorServer(impl AggregatorHandler) *AggregatorServer {
 	return &AggregatorServer{impl: impl}
 }
 
-func (s *AggregatorServer) Handle(ctx context.Context, msg *actor.Message) (proto.Message, error) {
+func (s *AggregatorServer) Handle(ctx context.Context, msg *actor.Message) error {
 	switch msg.Type {
 	case "pneumo.pipeline.v1.TaskResult":
 		req, ok := msg.Payload.(*TaskResult)
 		if !ok {
-			return nil, fmt.Errorf("Aggregator.Record: unexpected payload type %s", msg.Type)
+			return fmt.Errorf("Aggregator.Record: unexpected payload type %s", msg.Type)
 		}
-		return nil, s.impl.Record(ctx, req)
+		return s.impl.Record(ctx, req)
 	case "pneumo.pipeline.v1.StatsRequest":
 		req, ok := msg.Payload.(*StatsRequest)
 		if !ok {
-			return nil, fmt.Errorf("Aggregator.Snapshot: unexpected payload type %s", msg.Type)
+			return fmt.Errorf("Aggregator.Snapshot: unexpected payload type %s", msg.Type)
 		}
 		return s.impl.Snapshot(ctx, req)
 	default:
-		return nil, actor.ErrUnknownMessage
+		return actor.ErrUnknownMessage
 	}
 }
 
 // AggregatorRef is the typed client for a Aggregator actor. Its Target is either a fixed ActorRef or a well-known name resolved by the registry.
-type AggregatorRef struct {
-	sender actor.ActorID
-	target actor.Target
-}
+type AggregatorRef struct{ target actor.Target }
 
 func NewAggregatorRef(target actor.Target) *AggregatorRef { return &AggregatorRef{target: target} }
 
-func (r *AggregatorRef) WithSender(sender actor.ActorID) *AggregatorRef {
-	return &AggregatorRef{sender: sender, target: r.target}
-}
-
 func (r *AggregatorRef) TellRecord(msg *TaskResult) {
-	actor.TellFrom(r.sender, r.target, msg)
+	actor.Tell(r.target, msg)
 }
 
 func (r *AggregatorRef) TellSnapshot(msg *StatsRequest) {
-	actor.TellFrom(r.sender, r.target, msg)
-}
-
-func (r *AggregatorRef) AskSnapshot(ctx context.Context, msg *StatsRequest) (*StatsSnapshot, error) {
-	m, err := actor.Ask(ctx, r.target, msg)
-	if err != nil {
-		return nil, err
-	}
-	resp, ok := m.(*StatsSnapshot)
-	if !ok {
-		return nil, fmt.Errorf("unexpected response type %T", m)
-	}
-	return resp, nil
+	actor.Tell(r.target, msg)
 }

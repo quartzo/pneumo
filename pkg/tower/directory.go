@@ -6,8 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/protobuf/proto"
-
 	"pneumo/pkg/actor"
 	directorypb "pneumo/pkg/pb/directory"
 	"pneumo/pkg/transport"
@@ -116,21 +114,21 @@ func (d *directoryActor) close() {
 	})
 }
 
-func (d *directoryActor) handle(_ context.Context, msg *actor.Message) (proto.Message, error) {
+func (d *directoryActor) handle(_ context.Context, msg *actor.Message) error {
 	switch payload := msg.Payload.(type) {
 	case *directoryStartMsg:
 		d.syncAll(time.Now(), true)
 	case *directoryTickMsg:
 		d.syncAll(time.Now(), false)
 	case *directorypb.DirectoryState:
-		d.merge(payload, msg.Sender, time.Now())
+		d.merge(payload, time.Now())
 	}
-	return nil, nil
+	return nil
 }
 
-func (d *directoryActor) merge(state *directorypb.DirectoryState, sender actor.ActorRef, now time.Time) {
-	if sender.Realm != 0 {
-		if peer, ok := d.peers[sender.Realm]; ok && sender.Realm != d.self.GetRealm() {
+func (d *directoryActor) merge(state *directorypb.DirectoryState, now time.Time) {
+	if senderRealm := state.GetSenderRealm(); senderRealm != 0 {
+		if peer, ok := d.peers[senderRealm]; ok && senderRealm != d.self.GetRealm() {
 			peer.lastHeard = now
 			peer.dormant = false
 		}
@@ -167,7 +165,7 @@ func (d *directoryActor) syncAll(now time.Time, force bool) {
 	for _, peer := range d.peers {
 		entries = append(entries, &directorypb.RealmInfo{Realm: peer.info.GetRealm(), RedisUrl: peer.info.GetRedisUrl()})
 	}
-	state := &directorypb.DirectoryState{Entries: entries}
+	state := &directorypb.DirectoryState{SenderRealm: d.self.GetRealm(), Entries: entries}
 	for realm, peer := range d.peers {
 		if realm == d.self.GetRealm() || peer.dormant {
 			continue
@@ -193,6 +191,6 @@ func (d *directoryActor) syncAll(now time.Time, force bool) {
 			}
 		}
 		peer.lastSent = now
-		actor.TellAs(d.selfID, d.rt.Target(actor.SystemDirectoryRef(realm)), state)
+		actor.Tell(d.rt.Target(actor.SystemDirectoryRef(realm)), state)
 	}
 }

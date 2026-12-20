@@ -21,6 +21,69 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+// ReplyTarget is embedded in requests that expect a response. The controller
+// sends the response via ordinary Tell to this mailbox; there is no generic
+// request/reply metadata in the transport envelope.
+type ReplyTarget struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Realm         uint64                 `protobuf:"varint,1,opt,name=realm,proto3" json:"realm,omitempty"`
+	Node          uint64                 `protobuf:"varint,2,opt,name=node,proto3" json:"node,omitempty"`
+	Actor         uint64                 `protobuf:"varint,3,opt,name=actor,proto3" json:"actor,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReplyTarget) Reset() {
+	*x = ReplyTarget{}
+	mi := &file_nodecontrol_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReplyTarget) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReplyTarget) ProtoMessage() {}
+
+func (x *ReplyTarget) ProtoReflect() protoreflect.Message {
+	mi := &file_nodecontrol_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReplyTarget.ProtoReflect.Descriptor instead.
+func (*ReplyTarget) Descriptor() ([]byte, []int) {
+	return file_nodecontrol_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *ReplyTarget) GetRealm() uint64 {
+	if x != nil {
+		return x.Realm
+	}
+	return 0
+}
+
+func (x *ReplyTarget) GetNode() uint64 {
+	if x != nil {
+		return x.Node
+	}
+	return 0
+}
+
+func (x *ReplyTarget) GetActor() uint64 {
+	if x != nil {
+		return x.Actor
+	}
+	return 0
+}
+
 // Requests handled by the realm Tower controller at the reserved system
 // mailbox (realm, 0, SystemTowerControllerActorID).
 type StartNodeRequest struct {
@@ -32,13 +95,14 @@ type StartNodeRequest struct {
 	Env           map[string]string `protobuf:"bytes,4,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	User          string            `protobuf:"bytes,5,opt,name=user,proto3" json:"user,omitempty"`
 	Group         string            `protobuf:"bytes,6,opt,name=group,proto3" json:"group,omitempty"`
+	ReplyTo       *ReplyTarget      `protobuf:"bytes,7,opt,name=reply_to,json=replyTo,proto3" json:"reply_to,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StartNodeRequest) Reset() {
 	*x = StartNodeRequest{}
-	mi := &file_nodecontrol_proto_msgTypes[0]
+	mi := &file_nodecontrol_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -50,7 +114,7 @@ func (x *StartNodeRequest) String() string {
 func (*StartNodeRequest) ProtoMessage() {}
 
 func (x *StartNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nodecontrol_proto_msgTypes[0]
+	mi := &file_nodecontrol_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -63,7 +127,7 @@ func (x *StartNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartNodeRequest.ProtoReflect.Descriptor instead.
 func (*StartNodeRequest) Descriptor() ([]byte, []int) {
-	return file_nodecontrol_proto_rawDescGZIP(), []int{0}
+	return file_nodecontrol_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *StartNodeRequest) GetConfigToml() string {
@@ -108,6 +172,13 @@ func (x *StartNodeRequest) GetGroup() string {
 	return ""
 }
 
+func (x *StartNodeRequest) GetReplyTo() *ReplyTarget {
+	if x != nil {
+		return x.ReplyTo
+	}
+	return nil
+}
+
 type StartNodeResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Ok            bool                   `protobuf:"varint,1,opt,name=ok,proto3" json:"ok,omitempty"`
@@ -120,7 +191,7 @@ type StartNodeResponse struct {
 
 func (x *StartNodeResponse) Reset() {
 	*x = StartNodeResponse{}
-	mi := &file_nodecontrol_proto_msgTypes[1]
+	mi := &file_nodecontrol_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -132,7 +203,7 @@ func (x *StartNodeResponse) String() string {
 func (*StartNodeResponse) ProtoMessage() {}
 
 func (x *StartNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nodecontrol_proto_msgTypes[1]
+	mi := &file_nodecontrol_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -145,7 +216,7 @@ func (x *StartNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartNodeResponse.ProtoReflect.Descriptor instead.
 func (*StartNodeResponse) Descriptor() ([]byte, []int) {
-	return file_nodecontrol_proto_rawDescGZIP(), []int{1}
+	return file_nodecontrol_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *StartNodeResponse) GetOk() bool {
@@ -179,13 +250,14 @@ func (x *StartNodeResponse) GetError() string {
 type StopNodeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	ReplyTo       *ReplyTarget           `protobuf:"bytes,2,opt,name=reply_to,json=replyTo,proto3" json:"reply_to,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *StopNodeRequest) Reset() {
 	*x = StopNodeRequest{}
-	mi := &file_nodecontrol_proto_msgTypes[2]
+	mi := &file_nodecontrol_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -197,7 +269,7 @@ func (x *StopNodeRequest) String() string {
 func (*StopNodeRequest) ProtoMessage() {}
 
 func (x *StopNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nodecontrol_proto_msgTypes[2]
+	mi := &file_nodecontrol_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -210,7 +282,7 @@ func (x *StopNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopNodeRequest.ProtoReflect.Descriptor instead.
 func (*StopNodeRequest) Descriptor() ([]byte, []int) {
-	return file_nodecontrol_proto_rawDescGZIP(), []int{2}
+	return file_nodecontrol_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *StopNodeRequest) GetNodeId() string {
@@ -218,6 +290,13 @@ func (x *StopNodeRequest) GetNodeId() string {
 		return x.NodeId
 	}
 	return ""
+}
+
+func (x *StopNodeRequest) GetReplyTo() *ReplyTarget {
+	if x != nil {
+		return x.ReplyTo
+	}
+	return nil
 }
 
 type StopNodeResponse struct {
@@ -230,7 +309,7 @@ type StopNodeResponse struct {
 
 func (x *StopNodeResponse) Reset() {
 	*x = StopNodeResponse{}
-	mi := &file_nodecontrol_proto_msgTypes[3]
+	mi := &file_nodecontrol_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -242,7 +321,7 @@ func (x *StopNodeResponse) String() string {
 func (*StopNodeResponse) ProtoMessage() {}
 
 func (x *StopNodeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nodecontrol_proto_msgTypes[3]
+	mi := &file_nodecontrol_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -255,7 +334,7 @@ func (x *StopNodeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopNodeResponse.ProtoReflect.Descriptor instead.
 func (*StopNodeResponse) Descriptor() ([]byte, []int) {
-	return file_nodecontrol_proto_rawDescGZIP(), []int{3}
+	return file_nodecontrol_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *StopNodeResponse) GetOk() bool {
@@ -289,13 +368,14 @@ type EnableNodeRequest struct {
 	Env           map[string]string `protobuf:"bytes,10,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	User          string            `protobuf:"bytes,11,opt,name=user,proto3" json:"user,omitempty"`
 	Group         string            `protobuf:"bytes,12,opt,name=group,proto3" json:"group,omitempty"`
+	ReplyTo       *ReplyTarget      `protobuf:"bytes,13,opt,name=reply_to,json=replyTo,proto3" json:"reply_to,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *EnableNodeRequest) Reset() {
 	*x = EnableNodeRequest{}
-	mi := &file_nodecontrol_proto_msgTypes[4]
+	mi := &file_nodecontrol_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -307,7 +387,7 @@ func (x *EnableNodeRequest) String() string {
 func (*EnableNodeRequest) ProtoMessage() {}
 
 func (x *EnableNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nodecontrol_proto_msgTypes[4]
+	mi := &file_nodecontrol_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -320,7 +400,7 @@ func (x *EnableNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnableNodeRequest.ProtoReflect.Descriptor instead.
 func (*EnableNodeRequest) Descriptor() ([]byte, []int) {
-	return file_nodecontrol_proto_rawDescGZIP(), []int{4}
+	return file_nodecontrol_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *EnableNodeRequest) GetNodeId() string {
@@ -407,17 +487,25 @@ func (x *EnableNodeRequest) GetGroup() string {
 	return ""
 }
 
+func (x *EnableNodeRequest) GetReplyTo() *ReplyTarget {
+	if x != nil {
+		return x.ReplyTo
+	}
+	return nil
+}
+
 type DisableNodeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
 	StopNow       bool                   `protobuf:"varint,2,opt,name=stop_now,json=stopNow,proto3" json:"stop_now,omitempty"`
+	ReplyTo       *ReplyTarget           `protobuf:"bytes,3,opt,name=reply_to,json=replyTo,proto3" json:"reply_to,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DisableNodeRequest) Reset() {
 	*x = DisableNodeRequest{}
-	mi := &file_nodecontrol_proto_msgTypes[5]
+	mi := &file_nodecontrol_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -429,7 +517,7 @@ func (x *DisableNodeRequest) String() string {
 func (*DisableNodeRequest) ProtoMessage() {}
 
 func (x *DisableNodeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nodecontrol_proto_msgTypes[5]
+	mi := &file_nodecontrol_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -442,7 +530,7 @@ func (x *DisableNodeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DisableNodeRequest.ProtoReflect.Descriptor instead.
 func (*DisableNodeRequest) Descriptor() ([]byte, []int) {
-	return file_nodecontrol_proto_rawDescGZIP(), []int{5}
+	return file_nodecontrol_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *DisableNodeRequest) GetNodeId() string {
@@ -459,6 +547,13 @@ func (x *DisableNodeRequest) GetStopNow() bool {
 	return false
 }
 
+func (x *DisableNodeRequest) GetReplyTo() *ReplyTarget {
+	if x != nil {
+		return x.ReplyTo
+	}
+	return nil
+}
+
 type PolicyResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Ok            bool                   `protobuf:"varint,1,opt,name=ok,proto3" json:"ok,omitempty"`
@@ -471,7 +566,7 @@ type PolicyResponse struct {
 
 func (x *PolicyResponse) Reset() {
 	*x = PolicyResponse{}
-	mi := &file_nodecontrol_proto_msgTypes[6]
+	mi := &file_nodecontrol_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -483,7 +578,7 @@ func (x *PolicyResponse) String() string {
 func (*PolicyResponse) ProtoMessage() {}
 
 func (x *PolicyResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nodecontrol_proto_msgTypes[6]
+	mi := &file_nodecontrol_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -496,7 +591,7 @@ func (x *PolicyResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PolicyResponse.ProtoReflect.Descriptor instead.
 func (*PolicyResponse) Descriptor() ([]byte, []int) {
-	return file_nodecontrol_proto_rawDescGZIP(), []int{6}
+	return file_nodecontrol_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *PolicyResponse) GetOk() bool {
@@ -529,13 +624,14 @@ func (x *PolicyResponse) GetError() string {
 
 type ListNodeStatusesRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	ReplyTo       *ReplyTarget           `protobuf:"bytes,1,opt,name=reply_to,json=replyTo,proto3" json:"reply_to,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ListNodeStatusesRequest) Reset() {
 	*x = ListNodeStatusesRequest{}
-	mi := &file_nodecontrol_proto_msgTypes[7]
+	mi := &file_nodecontrol_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -547,7 +643,7 @@ func (x *ListNodeStatusesRequest) String() string {
 func (*ListNodeStatusesRequest) ProtoMessage() {}
 
 func (x *ListNodeStatusesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_nodecontrol_proto_msgTypes[7]
+	mi := &file_nodecontrol_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -560,7 +656,14 @@ func (x *ListNodeStatusesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListNodeStatusesRequest.ProtoReflect.Descriptor instead.
 func (*ListNodeStatusesRequest) Descriptor() ([]byte, []int) {
-	return file_nodecontrol_proto_rawDescGZIP(), []int{7}
+	return file_nodecontrol_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ListNodeStatusesRequest) GetReplyTo() *ReplyTarget {
+	if x != nil {
+		return x.ReplyTo
+	}
+	return nil
 }
 
 type NodeStatus struct {
@@ -581,7 +684,7 @@ type NodeStatus struct {
 
 func (x *NodeStatus) Reset() {
 	*x = NodeStatus{}
-	mi := &file_nodecontrol_proto_msgTypes[8]
+	mi := &file_nodecontrol_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -593,7 +696,7 @@ func (x *NodeStatus) String() string {
 func (*NodeStatus) ProtoMessage() {}
 
 func (x *NodeStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_nodecontrol_proto_msgTypes[8]
+	mi := &file_nodecontrol_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -606,7 +709,7 @@ func (x *NodeStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeStatus.ProtoReflect.Descriptor instead.
 func (*NodeStatus) Descriptor() ([]byte, []int) {
-	return file_nodecontrol_proto_rawDescGZIP(), []int{8}
+	return file_nodecontrol_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *NodeStatus) GetNodeId() string {
@@ -688,7 +791,7 @@ type ListNodeStatusesResponse struct {
 
 func (x *ListNodeStatusesResponse) Reset() {
 	*x = ListNodeStatusesResponse{}
-	mi := &file_nodecontrol_proto_msgTypes[9]
+	mi := &file_nodecontrol_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -700,7 +803,7 @@ func (x *ListNodeStatusesResponse) String() string {
 func (*ListNodeStatusesResponse) ProtoMessage() {}
 
 func (x *ListNodeStatusesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_nodecontrol_proto_msgTypes[9]
+	mi := &file_nodecontrol_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -713,7 +816,7 @@ func (x *ListNodeStatusesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListNodeStatusesResponse.ProtoReflect.Descriptor instead.
 func (*ListNodeStatusesResponse) Descriptor() ([]byte, []int) {
-	return file_nodecontrol_proto_rawDescGZIP(), []int{9}
+	return file_nodecontrol_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *ListNodeStatusesResponse) GetNodes() []*NodeStatus {
@@ -727,7 +830,11 @@ var File_nodecontrol_proto protoreflect.FileDescriptor
 
 const file_nodecontrol_proto_rawDesc = "" +
 	"\n" +
-	"\x11nodecontrol.proto\x12\x15pneumo.nodecontrol.v1\"\x8d\x02\n" +
+	"\x11nodecontrol.proto\x12\x15pneumo.nodecontrol.v1\"M\n" +
+	"\vReplyTarget\x12\x14\n" +
+	"\x05realm\x18\x01 \x01(\x04R\x05realm\x12\x12\n" +
+	"\x04node\x18\x02 \x01(\x04R\x04node\x12\x14\n" +
+	"\x05actor\x18\x03 \x01(\x04R\x05actor\"\xcc\x02\n" +
 	"\x10StartNodeRequest\x12\x1f\n" +
 	"\vconfig_toml\x18\x01 \x01(\tR\n" +
 	"configToml\x12\x17\n" +
@@ -735,7 +842,8 @@ const file_nodecontrol_proto_rawDesc = "" +
 	"\bwork_dir\x18\x03 \x01(\tR\aworkDir\x12B\n" +
 	"\x03env\x18\x04 \x03(\v20.pneumo.nodecontrol.v1.StartNodeRequest.EnvEntryR\x03env\x12\x12\n" +
 	"\x04user\x18\x05 \x01(\tR\x04user\x12\x14\n" +
-	"\x05group\x18\x06 \x01(\tR\x05group\x1a6\n" +
+	"\x05group\x18\x06 \x01(\tR\x05group\x12=\n" +
+	"\breply_to\x18\a \x01(\v2\".pneumo.nodecontrol.v1.ReplyTargetR\areplyTo\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"w\n" +
@@ -743,12 +851,13 @@ const file_nodecontrol_proto_rawDesc = "" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12#\n" +
 	"\rnode_instance\x18\x03 \x01(\x04R\fnodeInstance\x12\x14\n" +
-	"\x05error\x18\x04 \x01(\tR\x05error\"*\n" +
+	"\x05error\x18\x04 \x01(\tR\x05error\"i\n" +
 	"\x0fStopNodeRequest\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\tR\x06nodeId\"8\n" +
+	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12=\n" +
+	"\breply_to\x18\x02 \x01(\v2\".pneumo.nodecontrol.v1.ReplyTargetR\areplyTo\"8\n" +
 	"\x10StopNodeResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"\xcb\x03\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"\x8a\x04\n" +
 	"\x11EnableNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vconfig_toml\x18\x02 \x01(\tR\n" +
@@ -764,19 +873,22 @@ const file_nodecontrol_proto_rawDesc = "" +
 	"\x03env\x18\n" +
 	" \x03(\v21.pneumo.nodecontrol.v1.EnableNodeRequest.EnvEntryR\x03env\x12\x12\n" +
 	"\x04user\x18\v \x01(\tR\x04user\x12\x14\n" +
-	"\x05group\x18\f \x01(\tR\x05group\x1a6\n" +
+	"\x05group\x18\f \x01(\tR\x05group\x12=\n" +
+	"\breply_to\x18\r \x01(\v2\".pneumo.nodecontrol.v1.ReplyTargetR\areplyTo\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"H\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x87\x01\n" +
 	"\x12DisableNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x19\n" +
-	"\bstop_now\x18\x02 \x01(\bR\astopNow\"i\n" +
+	"\bstop_now\x18\x02 \x01(\bR\astopNow\x12=\n" +
+	"\breply_to\x18\x03 \x01(\v2\".pneumo.nodecontrol.v1.ReplyTargetR\areplyTo\"i\n" +
 	"\x0ePolicyResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aenabled\x18\x03 \x01(\bR\aenabled\x12\x14\n" +
-	"\x05error\x18\x04 \x01(\tR\x05error\"\x19\n" +
-	"\x17ListNodeStatusesRequest\"\xd2\x02\n" +
+	"\x05error\x18\x04 \x01(\tR\x05error\"X\n" +
+	"\x17ListNodeStatusesRequest\x12=\n" +
+	"\breply_to\x18\x01 \x01(\v2\".pneumo.nodecontrol.v1.ReplyTargetR\areplyTo\"\xd2\x02\n" +
 	"\n" +
 	"NodeStatus\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12#\n" +
@@ -806,30 +918,36 @@ func file_nodecontrol_proto_rawDescGZIP() []byte {
 	return file_nodecontrol_proto_rawDescData
 }
 
-var file_nodecontrol_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_nodecontrol_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_nodecontrol_proto_goTypes = []any{
-	(*StartNodeRequest)(nil),         // 0: pneumo.nodecontrol.v1.StartNodeRequest
-	(*StartNodeResponse)(nil),        // 1: pneumo.nodecontrol.v1.StartNodeResponse
-	(*StopNodeRequest)(nil),          // 2: pneumo.nodecontrol.v1.StopNodeRequest
-	(*StopNodeResponse)(nil),         // 3: pneumo.nodecontrol.v1.StopNodeResponse
-	(*EnableNodeRequest)(nil),        // 4: pneumo.nodecontrol.v1.EnableNodeRequest
-	(*DisableNodeRequest)(nil),       // 5: pneumo.nodecontrol.v1.DisableNodeRequest
-	(*PolicyResponse)(nil),           // 6: pneumo.nodecontrol.v1.PolicyResponse
-	(*ListNodeStatusesRequest)(nil),  // 7: pneumo.nodecontrol.v1.ListNodeStatusesRequest
-	(*NodeStatus)(nil),               // 8: pneumo.nodecontrol.v1.NodeStatus
-	(*ListNodeStatusesResponse)(nil), // 9: pneumo.nodecontrol.v1.ListNodeStatusesResponse
-	nil,                              // 10: pneumo.nodecontrol.v1.StartNodeRequest.EnvEntry
-	nil,                              // 11: pneumo.nodecontrol.v1.EnableNodeRequest.EnvEntry
+	(*ReplyTarget)(nil),              // 0: pneumo.nodecontrol.v1.ReplyTarget
+	(*StartNodeRequest)(nil),         // 1: pneumo.nodecontrol.v1.StartNodeRequest
+	(*StartNodeResponse)(nil),        // 2: pneumo.nodecontrol.v1.StartNodeResponse
+	(*StopNodeRequest)(nil),          // 3: pneumo.nodecontrol.v1.StopNodeRequest
+	(*StopNodeResponse)(nil),         // 4: pneumo.nodecontrol.v1.StopNodeResponse
+	(*EnableNodeRequest)(nil),        // 5: pneumo.nodecontrol.v1.EnableNodeRequest
+	(*DisableNodeRequest)(nil),       // 6: pneumo.nodecontrol.v1.DisableNodeRequest
+	(*PolicyResponse)(nil),           // 7: pneumo.nodecontrol.v1.PolicyResponse
+	(*ListNodeStatusesRequest)(nil),  // 8: pneumo.nodecontrol.v1.ListNodeStatusesRequest
+	(*NodeStatus)(nil),               // 9: pneumo.nodecontrol.v1.NodeStatus
+	(*ListNodeStatusesResponse)(nil), // 10: pneumo.nodecontrol.v1.ListNodeStatusesResponse
+	nil,                              // 11: pneumo.nodecontrol.v1.StartNodeRequest.EnvEntry
+	nil,                              // 12: pneumo.nodecontrol.v1.EnableNodeRequest.EnvEntry
 }
 var file_nodecontrol_proto_depIdxs = []int32{
-	10, // 0: pneumo.nodecontrol.v1.StartNodeRequest.env:type_name -> pneumo.nodecontrol.v1.StartNodeRequest.EnvEntry
-	11, // 1: pneumo.nodecontrol.v1.EnableNodeRequest.env:type_name -> pneumo.nodecontrol.v1.EnableNodeRequest.EnvEntry
-	8,  // 2: pneumo.nodecontrol.v1.ListNodeStatusesResponse.nodes:type_name -> pneumo.nodecontrol.v1.NodeStatus
-	3,  // [3:3] is the sub-list for method output_type
-	3,  // [3:3] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	11, // 0: pneumo.nodecontrol.v1.StartNodeRequest.env:type_name -> pneumo.nodecontrol.v1.StartNodeRequest.EnvEntry
+	0,  // 1: pneumo.nodecontrol.v1.StartNodeRequest.reply_to:type_name -> pneumo.nodecontrol.v1.ReplyTarget
+	0,  // 2: pneumo.nodecontrol.v1.StopNodeRequest.reply_to:type_name -> pneumo.nodecontrol.v1.ReplyTarget
+	12, // 3: pneumo.nodecontrol.v1.EnableNodeRequest.env:type_name -> pneumo.nodecontrol.v1.EnableNodeRequest.EnvEntry
+	0,  // 4: pneumo.nodecontrol.v1.EnableNodeRequest.reply_to:type_name -> pneumo.nodecontrol.v1.ReplyTarget
+	0,  // 5: pneumo.nodecontrol.v1.DisableNodeRequest.reply_to:type_name -> pneumo.nodecontrol.v1.ReplyTarget
+	0,  // 6: pneumo.nodecontrol.v1.ListNodeStatusesRequest.reply_to:type_name -> pneumo.nodecontrol.v1.ReplyTarget
+	9,  // 7: pneumo.nodecontrol.v1.ListNodeStatusesResponse.nodes:type_name -> pneumo.nodecontrol.v1.NodeStatus
+	8,  // [8:8] is the sub-list for method output_type
+	8,  // [8:8] is the sub-list for method input_type
+	8,  // [8:8] is the sub-list for extension type_name
+	8,  // [8:8] is the sub-list for extension extendee
+	0,  // [0:8] is the sub-list for field type_name
 }
 
 func init() { file_nodecontrol_proto_init() }
@@ -843,7 +961,7 @@ func file_nodecontrol_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nodecontrol_proto_rawDesc), len(file_nodecontrol_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   12,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

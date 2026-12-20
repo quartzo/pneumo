@@ -4,31 +4,13 @@ package pneumo.envelope.v1;
 
 option go_package = "pneumo/pkg/pb/envelope;envelopepb";
 
-// ActorAddress is the complete numeric mailbox identity:
-// (realm, node instance, actor incarnation).
-message ActorAddress {
-  uint64 realm = 1;
-  uint64 node = 2;
-  uint64 actor = 3;
-}
-
-// RealmHint lets a receiving realm learn how to publish replies or forwarded
-// messages back to another realm. It is only attached on cross-realm traffic.
-message RealmHint {
-  uint64 realm = 1;
-  string redis_url = 2;
-}
-
-// Envelope is published on the Redis channel derived from target. Sender and
-// reply_to are complete actor addresses, so replies route without connection
-// affinity.
+// Envelope is published on the destination node's single channel. The node
+// identifier is the channel; the envelope only selects the destination
+// mailbox (actor) and carries the message type/payload. There is no sender or
+// RPC metadata: actors that need identity/reply semantics define them inside
+// their own protocol messages.
 message Envelope {
-  ActorAddress target = 1;
-  ActorAddress sender = 2;
-  ActorAddress reply_to = 3;
-  string msg_type = 4;
-  bytes payload = 5;
-  string correlation_id = 6;
-  bytes trace_id = 7;
-  repeated RealmHint route_hints = 8;
+  uint64 actor = 1;
+  string msg_type = 2;
+  bytes payload = 3;
 }

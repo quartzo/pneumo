@@ -13,5 +13,6 @@ message RealmInfo {
 // DirectoryState is the complete set known by one DirectoryActor. Peers
 // exchange full state; they never send deltas.
 message DirectoryState {
-  repeated RealmInfo entries = 1;
+  uint64 sender_realm = 1;
+  repeated RealmInfo entries = 2;
 }

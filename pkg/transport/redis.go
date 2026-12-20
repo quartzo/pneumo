@@ -158,39 +158,15 @@ type remoteRoute struct {
 	client   *redis.Client
 }
 
-type pubAddress struct {
+type queuedEnvelope struct {
 	realm uint64
 	node  uint64
-	actor uint64
+	env   *envelopepb.Envelope
 }
 
-func addrOf(a *envelopepb.ActorAddress) pubAddress {
-	if a == nil {
-		return pubAddress{}
-	}
-	return pubAddress{realm: a.GetRealm(), node: a.GetNode(), actor: a.GetActor()}
-}
-
-type pubKey struct {
-	src pubAddress
-	dst pubAddress
-}
-
-type redisPairChannel struct {
-	tr   *Redis
-	key  pubKey
-	wake chan struct{}
-
-	mu     sync.Mutex
-	queue  []*envelopepb.Envelope
-	closed bool
-}
-
-const pairIdleTimeout = 30 * time.Second
-
-// Redis is a Pub/Sub envelope transport. Each directed actor pair has its own
-// unbounded publish queue and writer goroutine; PUBLISH for one pair does not
-// delay another pair. Local same-mailbox delivery never calls this transport.
+// Redis is a Pub/Sub envelope transport with one channel per node and one
+// unbounded outbound publish queue/writer per transport (node process).
+// Local same-node delivery never calls this transport.
 type Redis struct {
 	cfg      RedisConfig
 	client   *redis.Client
@@ -207,12 +183,13 @@ type Redis struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	subMu sync.Mutex
+	subMu      sync.Mutex
+	subscribed map[uint64]struct{}
 
-	mu     sync.Mutex
-	pairs  map[pubKey]*redisPairChannel
-	closed bool
-	pairWG sync.WaitGroup
+	outMu    sync.Mutex
+	outQueue []queuedEnvelope
+	outWake  chan struct{}
+	closed   bool
 
 	cbMu sync.RWMutex
 	cb   Callbacks
@@ -253,15 +230,16 @@ func NewRedis(cfg RedisConfig) (*Redis, error) {
 		peers[alias] = url
 	}
 	t := &Redis{
-		cfg:      cfg,
-		client:   client,
-		logger:   logger,
-		realm:    realm,
-		identity: cfg.Identity,
-		alias:    cfg.NodeAlias,
-		peers:    peers,
-		routes:   make(map[uint64]*remoteRoute),
-		pairs:    make(map[pubKey]*redisPairChannel),
+		cfg:        cfg,
+		client:     client,
+		logger:     logger,
+		realm:      realm,
+		identity:   cfg.Identity,
+		alias:      cfg.NodeAlias,
+		peers:      peers,
+		routes:     make(map[uint64]*remoteRoute),
+		subscribed: make(map[uint64]struct{}),
+		outWake:    make(chan struct{}, 1),
 	}
 	t.routes[realm] = &remoteRoute{realm: realm, identity: cfg.Identity, url: cfg.URL, client: client}
 	for _, url := range peers {
@@ -359,8 +337,20 @@ func nodesKey(realm uint64) string {
 	return fmt.Sprintf("pneumo:%016x:nodes", realm)
 }
 
-func mailboxChannel(a *envelopepb.ActorAddress) string {
-	return fmt.Sprintf("pneumo:%016x:%016x:%016x", a.GetRealm(), a.GetNode(), a.GetActor())
+func nodeChannel(realm, node uint64) string {
+	return fmt.Sprintf("pneumo:%016x:%016x", realm, node)
+}
+
+func parseNodeChannel(channel string) (uint64, bool) {
+	idx := strings.LastIndexByte(channel, ':')
+	if idx < 0 || idx+1 == len(channel) {
+		return 0, false
+	}
+	node, err := strconv.ParseUint(channel[idx+1:], 16, 64)
+	if err != nil {
+		return 0, false
+	}
+	return node, true
 }
 
 func (t *Redis) Start(ctx context.Context) error {
@@ -375,6 +365,7 @@ func (t *Redis) Start(ctx context.Context) error {
 	}
 	t.pubsub = t.client.Subscribe(ctx)
 	go t.receiveLoop()
+	go t.publishLoop()
 	return nil
 }
 
@@ -388,158 +379,105 @@ func (t *Redis) receiveLoop() {
 			if !ok {
 				return
 			}
+			node, ok := parseNodeChannel(msg.Channel)
+			if !ok {
+				continue
+			}
 			env := new(envelopepb.Envelope)
 			if err := proto.Unmarshal([]byte(msg.Payload), env); err != nil {
 				continue
 			}
-			for _, hint := range env.GetRouteHints() {
-				route, err := t.internRouteURL(hint.GetRedisUrl())
-				if err != nil || route.realm != hint.GetRealm() {
-					continue // invalid hint: ignore, never alter envelope routing
-				}
-			}
 			if cb := t.callbacks(); cb.OnEnvelope != nil {
-				cb.OnEnvelope(env)
+				cb.OnEnvelope(node, env)
 			}
 		}
 	}
 }
 
-func (t *Redis) Subscribe(target *envelopepb.ActorAddress) error {
-	if t.pubsub == nil || target == nil {
+// SubscribeNode subscribes this transport to the single Redis channel of one
+// node instance (0 selects the realm system namespace). Subscriptions are
+// idempotent and never happen per actor mailbox.
+func (t *Redis) SubscribeNode(node uint64) error {
+	if t.pubsub == nil {
 		return fmt.Errorf("transport: not started")
+	}
+	t.subMu.Lock()
+	defer t.subMu.Unlock()
+	if _, ok := t.subscribed[node]; ok {
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(t.ctx, 5*time.Second)
 	defer cancel()
-	t.subMu.Lock()
-	defer t.subMu.Unlock()
-	return t.pubsub.Subscribe(ctx, mailboxChannel(target))
-}
-
-func (t *Redis) Unsubscribe(target *envelopepb.ActorAddress) {
-	if t.pubsub == nil || target == nil {
-		return
+	if err := t.pubsub.Subscribe(ctx, nodeChannel(t.realm, node)); err != nil {
+		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	t.subMu.Lock()
-	defer t.subMu.Unlock()
-	_ = t.pubsub.Unsubscribe(ctx, mailboxChannel(target))
+	t.subscribed[node] = struct{}{}
+	return nil
 }
 
-// Send enqueues env into the directed pair's unbounded publish queue. It
-// returns false when the transport is closed, the target is in another realm
-// (cross-realm routing is out of scope for v0), or the envelope is invalid.
-func (t *Redis) Send(env *envelopepb.Envelope) bool {
-	if env == nil || env.GetTarget() == nil {
+// Send enqueues env into the single unbounded outbound queue of this node
+// process. The destination (realm, node) selects the Redis route/channel and
+// is not stored in the envelope. It returns false when the transport is
+// closed, the destination realm is unknown, or the envelope is invalid.
+func (t *Redis) Send(realm, node uint64, env *envelopepb.Envelope) bool {
+	if env == nil || env.GetActor() == 0 || realm == 0 {
 		return false
 	}
-	if _, ok := t.routeFor(env.GetTarget().GetRealm()); !ok {
+	if _, ok := t.routeFor(realm); !ok {
 		return false // unknown realm route
 	}
-	t.attachRouteHints(env)
-	key := pubKey{src: addrOf(env.GetSender()), dst: addrOf(env.GetTarget())}
-	for {
-		t.mu.Lock()
-		if t.closed {
-			t.mu.Unlock()
-			return false
-		}
-		pc := t.pairs[key]
-		start := false
-		if pc == nil {
-			pc = &redisPairChannel{tr: t, key: key, wake: make(chan struct{}, 1)}
-			t.pairs[key] = pc
-			t.pairWG.Add(1)
-			start = true
-		}
-		t.mu.Unlock()
-		if start {
-			go t.runPair(pc)
-		}
-		if pc.enqueue(env) {
-			return true
-		}
-	}
-}
-
-func (pc *redisPairChannel) enqueue(env *envelopepb.Envelope) bool {
-	pc.mu.Lock()
-	if pc.closed {
-		pc.mu.Unlock()
+	t.outMu.Lock()
+	if t.closed {
+		t.outMu.Unlock()
 		return false
 	}
-	pc.queue = append(pc.queue, env)
-	pc.mu.Unlock()
+	t.outQueue = append(t.outQueue, queuedEnvelope{realm: realm, node: node, env: env})
+	t.outMu.Unlock()
 	select {
-	case pc.wake <- struct{}{}:
+	case t.outWake <- struct{}{}:
 	default:
 	}
 	return true
 }
 
-func (pc *redisPairChannel) next(ctx context.Context) (*envelopepb.Envelope, bool) {
+func (t *Redis) nextOutbound() (queuedEnvelope, bool) {
 	for {
-		pc.mu.Lock()
-		if pc.closed {
-			pc.mu.Unlock()
-			return nil, false
+		t.outMu.Lock()
+		if len(t.outQueue) > 0 {
+			item := t.outQueue[0]
+			t.outQueue[0] = queuedEnvelope{}
+			t.outQueue = t.outQueue[1:]
+			t.outMu.Unlock()
+			return item, true
 		}
-		if len(pc.queue) > 0 {
-			env := pc.queue[0]
-			pc.queue[0] = nil
-			pc.queue = pc.queue[1:]
-			pc.mu.Unlock()
-			return env, true
-		}
-		pc.mu.Unlock()
+		t.outMu.Unlock()
 		select {
-		case <-pc.wake:
-		case <-ctx.Done():
-			return nil, false
-		case <-time.After(pairIdleTimeout):
-			pc.mu.Lock()
-			if len(pc.queue) == 0 {
-				pc.closed = true
-				pc.mu.Unlock()
-				return nil, false
-			}
-			pc.mu.Unlock()
+		case <-t.outWake:
+		case <-t.ctx.Done():
+			return queuedEnvelope{}, false
 		}
 	}
 }
 
-func (t *Redis) removePair(pc *redisPairChannel) {
-	t.mu.Lock()
-	if t.pairs[pc.key] == pc {
-		delete(t.pairs, pc.key)
-	}
-	t.mu.Unlock()
-}
-
-func (t *Redis) runPair(pc *redisPairChannel) {
-	defer t.pairWG.Done()
+func (t *Redis) publishLoop() {
 	for {
-		env, ok := pc.next(t.ctx)
+		item, ok := t.nextOutbound()
 		if !ok {
-			if t.ctx.Err() == nil {
-				t.removePair(pc)
-			}
 			return
 		}
-		data, err := proto.Marshal(env)
+		data, err := proto.Marshal(item.env)
 		if err != nil {
 			continue
 		}
-		route, ok := t.routeFor(env.GetTarget().GetRealm())
+		route, ok := t.routeFor(item.realm)
 		if !ok {
 			continue
 		}
-		if err := route.client.Publish(t.ctx, mailboxChannel(env.GetTarget()), data).Err(); err != nil {
+		if err := route.client.Publish(t.ctx, nodeChannel(item.realm, item.node), data).Err(); err != nil {
 			if t.ctx.Err() != nil {
 				return
 			}
-			t.logger.Debug("redis publish failed", "realm", route.realm, "err", err)
+			t.logger.Debug("redis publish failed", "realm", item.realm, "node", item.node, "err", err)
 		}
 	}
 }
@@ -605,31 +543,6 @@ func (t *Redis) ListNodes(ctx context.Context) (map[string]uint64, error) {
 	return out, nil
 }
 
-// attachRouteHints adds URL hints for foreign realms referenced by sender and
-// reply_to when a message crosses to another realm. Hints are only added for
-// routes already interned locally; they let the receiver reply/forward back.
-func (t *Redis) attachRouteHints(env *envelopepb.Envelope) {
-	targetRealm := env.GetTarget().GetRealm()
-	if targetRealm == t.realm {
-		return
-	}
-	add := func(a *envelopepb.ActorAddress) {
-		if a == nil || a.GetRealm() == 0 || a.GetRealm() == targetRealm {
-			return
-		}
-		for _, h := range env.GetRouteHints() {
-			if h.GetRealm() == a.GetRealm() {
-				return
-			}
-		}
-		if route, ok := t.routeFor(a.GetRealm()); ok {
-			env.RouteHints = append(env.RouteHints, &envelopepb.RealmHint{Realm: route.realm, RedisUrl: route.url})
-		}
-	}
-	add(env.GetSender())
-	add(env.GetReplyTo())
-}
-
 func (t *Redis) Close() error {
 	t.closeOnce.Do(func() {
 		if t.cancel != nil {
@@ -643,10 +556,10 @@ func (t *Redis) Close() error {
 			}
 			t.cancel()
 		}
-		t.mu.Lock()
+		t.outMu.Lock()
 		t.closed = true
-		t.pairs = make(map[pubKey]*redisPairChannel)
-		t.mu.Unlock()
+		t.outQueue = nil
+		t.outMu.Unlock()
 		if t.pubsub != nil {
 			_ = t.pubsub.Close()
 		}
@@ -662,7 +575,6 @@ func (t *Redis) Close() error {
 		for _, route := range routes {
 			_ = route.client.Close()
 		}
-		t.pairWG.Wait()
 	})
 	return t.closeErr
 }

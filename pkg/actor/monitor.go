@@ -120,6 +120,5 @@ func (r *Runtime) deliverMonitorDown(observer ActorID, down *MonitorDown) {
 		Target:  ActorRef{Realm: r.realm, Node: r.node, ActorID: observer},
 		Type:    MonitorDownType,
 		Payload: down,
-		Sender:  down.Target,
 	})
 }

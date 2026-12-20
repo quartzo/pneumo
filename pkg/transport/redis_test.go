@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"strconv"
 	"testing"
 	"time"
 
@@ -43,7 +44,7 @@ func TestRedisIdentityCanonicalURL(t *testing.T) {
 	}
 }
 
-func TestRedisDeliversEnvelopesAndUsesPairQueues(t *testing.T) {
+func TestRedisNodeChannelAndSingleOutboundQueue(t *testing.T) {
 	mr := miniredis.RunT(t)
 	url := "redis://" + mr.Addr()
 	realm, err := DefaultRedisRealm(url)
@@ -69,50 +70,56 @@ func TestRedisDeliversEnvelopesAndUsesPairQueues(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 
-	targetB := &envelopepb.ActorAddress{Realm: realm, Node: 22, Actor: 42}
-	envs := make(chan *envelopepb.Envelope, 16)
-	b.SetCallbacks(Callbacks{OnEnvelope: func(env *envelopepb.Envelope) { envs <- env }})
-	if err := b.Subscribe(targetB); err != nil {
-		t.Fatalf("subscribe target: %v", err)
+	type received struct {
+		node uint64
+		env  *envelopepb.Envelope
+	}
+	envs := make(chan received, 64)
+	b.SetCallbacks(Callbacks{OnEnvelope: func(node uint64, env *envelopepb.Envelope) {
+		envs <- received{node: node, env: env}
+	}})
+	if err := b.SubscribeNode(22); err != nil {
+		t.Fatalf("subscribe node: %v", err)
+	}
+	// Subscribing the node channel is idempotent and does not create per-actor
+	// mailboxes/channels.
+	if err := b.SubscribeNode(22); err != nil {
+		t.Fatalf("repeat subscribe node: %v", err)
 	}
 
-	makeEnv := func(sender uint64, corr string) *envelopepb.Envelope {
+	makeEnv := func(actor uint64, payload string) *envelopepb.Envelope {
 		return &envelopepb.Envelope{
-			Target:        targetB,
-			Sender:        &envelopepb.ActorAddress{Realm: realm, Node: 11, Actor: sender},
-			MsgType:       "test.Message",
-			Payload:       []byte{1},
-			CorrelationId: corr,
+			Actor:   actor,
+			MsgType: "test.Message",
+			Payload: []byte(payload),
 		}
 	}
-	for i := 1; i <= 2; i++ {
-		if !a.Send(makeEnv(7, "same")) {
-			t.Fatal("Send same pair returned false")
+	for i, actor := range []uint64{42, 43, 44} {
+		payload := "m" + string(rune('0'+i))
+		if !a.Send(realm, 22, makeEnv(actor, payload)) {
+			t.Fatal("Send returned false")
 		}
-		got := waitChan(t, "same-pair envelope", envs)
-		if got.GetCorrelationId() != "same" || got.GetSender().GetActor() != 7 {
-			t.Fatalf("envelope = %v", got)
+		got := waitChan(t, "node envelope", envs)
+		if got.node != 22 || got.env.GetActor() != actor || string(got.env.GetPayload()) != payload {
+			t.Fatalf("received = node %d env %v", got.node, got.env)
 		}
 	}
-	a.mu.Lock()
-	_, first := a.pairs[pubKey{
-		src: pubAddress{realm: realm, node: 11, actor: 7},
-		dst: pubAddress{realm: realm, node: 22, actor: 42},
-	}]
-	count1 := len(a.pairs)
-	a.mu.Unlock()
-	if !first || count1 != 1 {
-		t.Fatalf("pair queues = %d, first present=%v; want 1", count1, first)
+
+	// A burst of messages to different target actors uses the same node queue
+	// and preserves enqueue order in publication.
+	const burst = 50
+	for i := 0; i < burst; i++ {
+		if !a.Send(realm, 22, makeEnv(uint64(100+i), "b"+strconv.Itoa(i))) {
+			t.Fatal("burst Send returned false")
+		}
 	}
-	if !a.Send(makeEnv(8, "other")) {
-		t.Fatal("Send other pair returned false")
-	}
-	waitChan(t, "other-pair envelope", envs)
-	a.mu.Lock()
-	count2 := len(a.pairs)
-	a.mu.Unlock()
-	if count2 != 2 {
-		t.Fatalf("pair queues = %d, want 2", count2)
+	for i := 0; i < burst; i++ {
+		got := waitChan(t, "burst envelope", envs)
+		wantActor, wantPayload := uint64(100+i), "b"+strconv.Itoa(i)
+		if got.node != 22 || got.env.GetActor() != wantActor || string(got.env.GetPayload()) != wantPayload {
+			t.Fatalf("burst[%d] = node %d actor %d payload %q, want actor %d payload %q",
+				i, got.node, got.env.GetActor(), string(got.env.GetPayload()), wantActor, wantPayload)
+		}
 	}
 
 	// Node directory maps alias -> node instance.
@@ -126,14 +133,12 @@ func TestRedisDeliversEnvelopesAndUsesPairQueues(t *testing.T) {
 	}
 
 	// Different untrusted/unknown realm is dropped locally.
-	foreign := makeEnv(9, "foreign")
-	foreign.Target = &envelopepb.ActorAddress{Realm: realm + 1, Node: 22, Actor: 42}
-	if a.Send(foreign) {
+	if a.Send(realm+1, 22, makeEnv(42, "foreign")) {
 		t.Fatal("Send accepted an envelope for an unknown realm")
 	}
 }
 
-func TestRedisCrossRealmRouteHintAllowsReply(t *testing.T) {
+func TestRedisCrossRealmConversation(t *testing.T) {
 	mrA, mrB := miniredis.RunT(t), miniredis.RunT(t)
 	urlA, urlB := "redis://"+mrA.Addr(), "redis://"+mrB.Addr()
 	realmA, err := DefaultRedisRealm(urlA)
@@ -151,8 +156,8 @@ func TestRedisCrossRealmRouteHintAllowsReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// B is deliberately not configured with a route back to A; it must learn
-	// the origin route from the cross-realm hint.
+	// B has no configured route back to A; it interns the route explicitly
+	// (for example via realm discovery) before replying.
 	b, err := NewRedis(RedisConfig{URL: urlB, Realm: realmB, NodeInstance: 22, NodeAlias: "node-b"})
 	if err != nil {
 		t.Fatal(err)
@@ -168,45 +173,39 @@ func TestRedisCrossRealmRouteHintAllowsReply(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 
-	targetB := &envelopepb.ActorAddress{Realm: realmB, Node: 22, Actor: 42}
-	replyA := &envelopepb.ActorAddress{Realm: realmA, Node: 11, Actor: 2}
 	envsB := make(chan *envelopepb.Envelope, 4)
-	b.SetCallbacks(Callbacks{OnEnvelope: func(env *envelopepb.Envelope) { envsB <- env }})
-	if err := b.Subscribe(targetB); err != nil {
+	b.SetCallbacks(Callbacks{OnEnvelope: func(node uint64, env *envelopepb.Envelope) {
+		if node == 22 {
+			envsB <- env
+		}
+	}})
+	if err := b.SubscribeNode(22); err != nil {
 		t.Fatal(err)
 	}
 	envsA := make(chan *envelopepb.Envelope, 4)
-	a.SetCallbacks(Callbacks{OnEnvelope: func(env *envelopepb.Envelope) { envsA <- env }})
-	if err := a.Subscribe(replyA); err != nil {
+	a.SetCallbacks(Callbacks{OnEnvelope: func(node uint64, env *envelopepb.Envelope) {
+		if node == 11 {
+			envsA <- env
+		}
+	}})
+	if err := a.SubscribeNode(11); err != nil {
 		t.Fatal(err)
 	}
-	if !a.Send(&envelopepb.Envelope{
-		Target:        targetB,
-		Sender:        &envelopepb.ActorAddress{Realm: realmA, Node: 11, Actor: 7},
-		ReplyTo:       replyA,
-		MsgType:       "test.Request",
-		CorrelationId: "r1",
-	}) {
+	if !a.Send(realmB, 22, &envelopepb.Envelope{Actor: 42, MsgType: "test.Request", Payload: []byte("req")}) {
 		t.Fatal("cross-realm Send returned false")
 	}
 	got := waitChan(t, "cross-realm envelope", envsB)
-	if len(got.GetRouteHints()) == 0 {
-		t.Fatal("cross-realm envelope carried no route hint")
+	if got.GetActor() != 42 {
+		t.Fatalf("request envelope = %v", got)
 	}
-	// B learned realmA -> urlA from the hint and can now publish a reply.
-	if _, ok := b.routeFor(realmA); !ok {
-		t.Fatal("receiver did not intern the origin route hint")
+	if err := b.InternRoute(urlA); err != nil {
+		t.Fatal(err)
 	}
-	if !b.Send(&envelopepb.Envelope{
-		Target:        replyA,
-		Sender:        targetB,
-		MsgType:       "test.Response",
-		CorrelationId: "r1",
-	}) {
-		t.Fatal("reply to hinted realm returned false")
+	if !b.Send(realmA, 11, &envelopepb.Envelope{Actor: 2, MsgType: "test.Response", Payload: []byte("resp")}) {
+		t.Fatal("reply to learned realm returned false")
 	}
 	reply := waitChan(t, "reply at origin", envsA)
-	if reply.GetCorrelationId() != "r1" || reply.GetTarget().GetRealm() != realmA {
+	if reply.GetActor() != 2 || string(reply.GetPayload()) != "resp" {
 		t.Fatalf("reply envelope = %v", reply)
 	}
 }

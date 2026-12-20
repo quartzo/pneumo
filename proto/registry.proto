@@ -4,10 +4,15 @@ package pneumo.registry.v1;
 
 option go_package = "pneumo/pkg/pb/registry;registrypb";
 
-// LookupName is handled by the node-local registry system actor. A remote node
-// asks the owner node to resolve a name; there is no replicated registry.
+// LookupName is handled by the node-local registry system actor. The
+// requester puts its reply mailbox in the payload; the registry sends a
+// LookupNameResponse to that mailbox via an ordinary Tell. There is no
+// replicated registry.
 message LookupNameRequest {
   string name = 1;
+  uint64 reply_realm = 2;
+  uint64 reply_node = 3;
+  uint64 reply_actor = 4;
 }
 
 message LookupNameResponse {

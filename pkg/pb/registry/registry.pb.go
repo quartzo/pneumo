@@ -21,11 +21,16 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// LookupName is handled by the node-local registry system actor. A remote node
-// asks the owner node to resolve a name; there is no replicated registry.
+// LookupName is handled by the node-local registry system actor. The
+// requester puts its reply mailbox in the payload; the registry sends a
+// LookupNameResponse to that mailbox via an ordinary Tell. There is no
+// replicated registry.
 type LookupNameRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	ReplyRealm    uint64                 `protobuf:"varint,2,opt,name=reply_realm,json=replyRealm,proto3" json:"reply_realm,omitempty"`
+	ReplyNode     uint64                 `protobuf:"varint,3,opt,name=reply_node,json=replyNode,proto3" json:"reply_node,omitempty"`
+	ReplyActor    uint64                 `protobuf:"varint,4,opt,name=reply_actor,json=replyActor,proto3" json:"reply_actor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -65,6 +70,27 @@ func (x *LookupNameRequest) GetName() string {
 		return x.Name
 	}
 	return ""
+}
+
+func (x *LookupNameRequest) GetReplyRealm() uint64 {
+	if x != nil {
+		return x.ReplyRealm
+	}
+	return 0
+}
+
+func (x *LookupNameRequest) GetReplyNode() uint64 {
+	if x != nil {
+		return x.ReplyNode
+	}
+	return 0
+}
+
+func (x *LookupNameRequest) GetReplyActor() uint64 {
+	if x != nil {
+		return x.ReplyActor
+	}
+	return 0
 }
 
 type LookupNameResponse struct {
@@ -139,9 +165,15 @@ var File_registry_proto protoreflect.FileDescriptor
 
 const file_registry_proto_rawDesc = "" +
 	"\n" +
-	"\x0eregistry.proto\x12\x12pneumo.registry.v1\"'\n" +
+	"\x0eregistry.proto\x12\x12pneumo.registry.v1\"\x88\x01\n" +
 	"\x11LookupNameRequest\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\"j\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1f\n" +
+	"\vreply_realm\x18\x02 \x01(\x04R\n" +
+	"replyRealm\x12\x1d\n" +
+	"\n" +
+	"reply_node\x18\x03 \x01(\x04R\treplyNode\x12\x1f\n" +
+	"\vreply_actor\x18\x04 \x01(\x04R\n" +
+	"replyActor\"j\n" +
 	"\x12LookupNameResponse\x12\x14\n" +
 	"\x05found\x18\x01 \x01(\bR\x05found\x12\x14\n" +
 	"\x05realm\x18\x02 \x01(\x04R\x05realm\x12\x12\n" +

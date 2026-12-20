@@ -21,142 +21,23 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// ActorAddress is the complete numeric mailbox identity:
-// (realm, node instance, actor incarnation).
-type ActorAddress struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Realm         uint64                 `protobuf:"varint,1,opt,name=realm,proto3" json:"realm,omitempty"`
-	Node          uint64                 `protobuf:"varint,2,opt,name=node,proto3" json:"node,omitempty"`
-	Actor         uint64                 `protobuf:"varint,3,opt,name=actor,proto3" json:"actor,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ActorAddress) Reset() {
-	*x = ActorAddress{}
-	mi := &file_envelope_proto_msgTypes[0]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ActorAddress) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ActorAddress) ProtoMessage() {}
-
-func (x *ActorAddress) ProtoReflect() protoreflect.Message {
-	mi := &file_envelope_proto_msgTypes[0]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ActorAddress.ProtoReflect.Descriptor instead.
-func (*ActorAddress) Descriptor() ([]byte, []int) {
-	return file_envelope_proto_rawDescGZIP(), []int{0}
-}
-
-func (x *ActorAddress) GetRealm() uint64 {
-	if x != nil {
-		return x.Realm
-	}
-	return 0
-}
-
-func (x *ActorAddress) GetNode() uint64 {
-	if x != nil {
-		return x.Node
-	}
-	return 0
-}
-
-func (x *ActorAddress) GetActor() uint64 {
-	if x != nil {
-		return x.Actor
-	}
-	return 0
-}
-
-// RealmHint lets a receiving realm learn how to publish replies or forwarded
-// messages back to another realm. It is only attached on cross-realm traffic.
-type RealmHint struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Realm         uint64                 `protobuf:"varint,1,opt,name=realm,proto3" json:"realm,omitempty"`
-	RedisUrl      string                 `protobuf:"bytes,2,opt,name=redis_url,json=redisUrl,proto3" json:"redis_url,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *RealmHint) Reset() {
-	*x = RealmHint{}
-	mi := &file_envelope_proto_msgTypes[1]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *RealmHint) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*RealmHint) ProtoMessage() {}
-
-func (x *RealmHint) ProtoReflect() protoreflect.Message {
-	mi := &file_envelope_proto_msgTypes[1]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use RealmHint.ProtoReflect.Descriptor instead.
-func (*RealmHint) Descriptor() ([]byte, []int) {
-	return file_envelope_proto_rawDescGZIP(), []int{1}
-}
-
-func (x *RealmHint) GetRealm() uint64 {
-	if x != nil {
-		return x.Realm
-	}
-	return 0
-}
-
-func (x *RealmHint) GetRedisUrl() string {
-	if x != nil {
-		return x.RedisUrl
-	}
-	return ""
-}
-
-// Envelope is published on the Redis channel derived from target. Sender and
-// reply_to are complete actor addresses, so replies route without connection
-// affinity.
+// Envelope is published on the destination node's single channel. The node
+// identifier is the channel; the envelope only selects the destination
+// mailbox (actor) and carries the message type/payload. There is no sender or
+// RPC metadata: actors that need identity/reply semantics define them inside
+// their own protocol messages.
 type Envelope struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Target        *ActorAddress          `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
-	Sender        *ActorAddress          `protobuf:"bytes,2,opt,name=sender,proto3" json:"sender,omitempty"`
-	ReplyTo       *ActorAddress          `protobuf:"bytes,3,opt,name=reply_to,json=replyTo,proto3" json:"reply_to,omitempty"`
-	MsgType       string                 `protobuf:"bytes,4,opt,name=msg_type,json=msgType,proto3" json:"msg_type,omitempty"`
-	Payload       []byte                 `protobuf:"bytes,5,opt,name=payload,proto3" json:"payload,omitempty"`
-	CorrelationId string                 `protobuf:"bytes,6,opt,name=correlation_id,json=correlationId,proto3" json:"correlation_id,omitempty"`
-	TraceId       []byte                 `protobuf:"bytes,7,opt,name=trace_id,json=traceId,proto3" json:"trace_id,omitempty"`
-	RouteHints    []*RealmHint           `protobuf:"bytes,8,rep,name=route_hints,json=routeHints,proto3" json:"route_hints,omitempty"`
+	Actor         uint64                 `protobuf:"varint,1,opt,name=actor,proto3" json:"actor,omitempty"`
+	MsgType       string                 `protobuf:"bytes,2,opt,name=msg_type,json=msgType,proto3" json:"msg_type,omitempty"`
+	Payload       []byte                 `protobuf:"bytes,3,opt,name=payload,proto3" json:"payload,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Envelope) Reset() {
 	*x = Envelope{}
-	mi := &file_envelope_proto_msgTypes[2]
+	mi := &file_envelope_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -168,7 +49,7 @@ func (x *Envelope) String() string {
 func (*Envelope) ProtoMessage() {}
 
 func (x *Envelope) ProtoReflect() protoreflect.Message {
-	mi := &file_envelope_proto_msgTypes[2]
+	mi := &file_envelope_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -181,28 +62,14 @@ func (x *Envelope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Envelope.ProtoReflect.Descriptor instead.
 func (*Envelope) Descriptor() ([]byte, []int) {
-	return file_envelope_proto_rawDescGZIP(), []int{2}
+	return file_envelope_proto_rawDescGZIP(), []int{0}
 }
 
-func (x *Envelope) GetTarget() *ActorAddress {
+func (x *Envelope) GetActor() uint64 {
 	if x != nil {
-		return x.Target
+		return x.Actor
 	}
-	return nil
-}
-
-func (x *Envelope) GetSender() *ActorAddress {
-	if x != nil {
-		return x.Sender
-	}
-	return nil
-}
-
-func (x *Envelope) GetReplyTo() *ActorAddress {
-	if x != nil {
-		return x.ReplyTo
-	}
-	return nil
+	return 0
 }
 
 func (x *Envelope) GetMsgType() string {
@@ -219,49 +86,15 @@ func (x *Envelope) GetPayload() []byte {
 	return nil
 }
 
-func (x *Envelope) GetCorrelationId() string {
-	if x != nil {
-		return x.CorrelationId
-	}
-	return ""
-}
-
-func (x *Envelope) GetTraceId() []byte {
-	if x != nil {
-		return x.TraceId
-	}
-	return nil
-}
-
-func (x *Envelope) GetRouteHints() []*RealmHint {
-	if x != nil {
-		return x.RouteHints
-	}
-	return nil
-}
-
 var File_envelope_proto protoreflect.FileDescriptor
 
 const file_envelope_proto_rawDesc = "" +
 	"\n" +
-	"\x0eenvelope.proto\x12\x12pneumo.envelope.v1\"N\n" +
-	"\fActorAddress\x12\x14\n" +
-	"\x05realm\x18\x01 \x01(\x04R\x05realm\x12\x12\n" +
-	"\x04node\x18\x02 \x01(\x04R\x04node\x12\x14\n" +
-	"\x05actor\x18\x03 \x01(\x04R\x05actor\">\n" +
-	"\tRealmHint\x12\x14\n" +
-	"\x05realm\x18\x01 \x01(\x04R\x05realm\x12\x1b\n" +
-	"\tredis_url\x18\x02 \x01(\tR\bredisUrl\"\xf2\x02\n" +
-	"\bEnvelope\x128\n" +
-	"\x06target\x18\x01 \x01(\v2 .pneumo.envelope.v1.ActorAddressR\x06target\x128\n" +
-	"\x06sender\x18\x02 \x01(\v2 .pneumo.envelope.v1.ActorAddressR\x06sender\x12;\n" +
-	"\breply_to\x18\x03 \x01(\v2 .pneumo.envelope.v1.ActorAddressR\areplyTo\x12\x19\n" +
-	"\bmsg_type\x18\x04 \x01(\tR\amsgType\x12\x18\n" +
-	"\apayload\x18\x05 \x01(\fR\apayload\x12%\n" +
-	"\x0ecorrelation_id\x18\x06 \x01(\tR\rcorrelationId\x12\x19\n" +
-	"\btrace_id\x18\a \x01(\fR\atraceId\x12>\n" +
-	"\vroute_hints\x18\b \x03(\v2\x1d.pneumo.envelope.v1.RealmHintR\n" +
-	"routeHintsB#Z!pneumo/pkg/pb/envelope;envelopepbb\x06proto3"
+	"\x0eenvelope.proto\x12\x12pneumo.envelope.v1\"U\n" +
+	"\bEnvelope\x12\x14\n" +
+	"\x05actor\x18\x01 \x01(\x04R\x05actor\x12\x19\n" +
+	"\bmsg_type\x18\x02 \x01(\tR\amsgType\x12\x18\n" +
+	"\apayload\x18\x03 \x01(\fR\apayloadB#Z!pneumo/pkg/pb/envelope;envelopepbb\x06proto3"
 
 var (
 	file_envelope_proto_rawDescOnce sync.Once
@@ -275,22 +108,16 @@ func file_envelope_proto_rawDescGZIP() []byte {
 	return file_envelope_proto_rawDescData
 }
 
-var file_envelope_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
+var file_envelope_proto_msgTypes = make([]protoimpl.MessageInfo, 1)
 var file_envelope_proto_goTypes = []any{
-	(*ActorAddress)(nil), // 0: pneumo.envelope.v1.ActorAddress
-	(*RealmHint)(nil),    // 1: pneumo.envelope.v1.RealmHint
-	(*Envelope)(nil),     // 2: pneumo.envelope.v1.Envelope
+	(*Envelope)(nil), // 0: pneumo.envelope.v1.Envelope
 }
 var file_envelope_proto_depIdxs = []int32{
-	0, // 0: pneumo.envelope.v1.Envelope.target:type_name -> pneumo.envelope.v1.ActorAddress
-	0, // 1: pneumo.envelope.v1.Envelope.sender:type_name -> pneumo.envelope.v1.ActorAddress
-	0, // 2: pneumo.envelope.v1.Envelope.reply_to:type_name -> pneumo.envelope.v1.ActorAddress
-	1, // 3: pneumo.envelope.v1.Envelope.route_hints:type_name -> pneumo.envelope.v1.RealmHint
-	4, // [4:4] is the sub-list for method output_type
-	4, // [4:4] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	0, // [0:0] is the sub-list for method output_type
+	0, // [0:0] is the sub-list for method input_type
+	0, // [0:0] is the sub-list for extension type_name
+	0, // [0:0] is the sub-list for extension extendee
+	0, // [0:0] is the sub-list for field type_name
 }
 
 func init() { file_envelope_proto_init() }
@@ -304,7 +131,7 @@ func file_envelope_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_envelope_proto_rawDesc), len(file_envelope_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   3,
+			NumMessages:   1,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

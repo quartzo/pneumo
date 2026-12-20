@@ -401,7 +401,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 		Mailbox:   d.controllerMailbox,
 		Handler:   actor.HandlerFunc(d.handleControl),
 		Metrics:   actor.NoopMetrics{},
-		Reply:     d.rt.SendReply,
 	}
 	go func() {
 		defer close(d.controllerDone)
@@ -517,7 +516,19 @@ func (d *Daemon) shutdown(_ context.Context) {
 	_ = d.tr.Close()
 }
 
-func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) (proto.Message, error) {
+func (d *Daemon) replyControl(target *nodecontrolpb.ReplyTarget, resp proto.Message) {
+	if target == nil || target.GetActor() == 0 || resp == nil {
+		return
+	}
+	ref := actor.ActorRef{
+		Realm:   target.GetRealm(),
+		Node:    target.GetNode(),
+		ActorID: actor.ActorID(target.GetActor()),
+	}
+	actor.Tell(d.rt.Target(ref), resp)
+}
+
+func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) error {
 	switch payload := msg.Payload.(type) {
 	case *nodecontrolpb.StartNodeRequest:
 		configTOML := payload.GetConfigToml()
@@ -530,41 +541,44 @@ func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) (proto.Mes
 		if configTOML == "" {
 			entry := d.policyFor(payload.GetNodeId())
 			if entry == nil {
-				return &nodecontrolpb.StartNodeResponse{Ok: false, Error: fmt.Sprintf("node %q is not configured", payload.GetNodeId())}, nil
+				d.replyControl(payload.GetReplyTo(), &nodecontrolpb.StartNodeResponse{Ok: false, Error: fmt.Sprintf("node %q is not configured", payload.GetNodeId())})
+				return nil
 			}
 			configTOML = entry.ConfigTOML
 			overrides = entry.launchOverrides()
 		}
 		unit, err := d.startUnit(context.Background(), configTOML, true, overrides)
 		if err != nil {
-			return &nodecontrolpb.StartNodeResponse{Ok: false, Error: err.Error()}, nil
+			d.replyControl(payload.GetReplyTo(), &nodecontrolpb.StartNodeResponse{Ok: false, Error: err.Error()})
+			return nil
 		}
-		return &nodecontrolpb.StartNodeResponse{Ok: true, NodeId: unit.alias, NodeInstance: unit.nodeInstance}, nil
+		d.replyControl(payload.GetReplyTo(), &nodecontrolpb.StartNodeResponse{Ok: true, NodeId: unit.alias, NodeInstance: unit.nodeInstance})
 
 	case *nodecontrolpb.EnableNodeRequest:
 		resp, err := d.enablePolicy(payload)
 		if err != nil {
-			return &nodecontrolpb.PolicyResponse{Ok: false, NodeId: payload.GetNodeId(), Error: err.Error()}, nil
+			resp = &nodecontrolpb.PolicyResponse{Ok: false, NodeId: payload.GetNodeId(), Error: err.Error()}
 		}
-		return resp, nil
+		d.replyControl(payload.GetReplyTo(), resp)
 
 	case *nodecontrolpb.DisableNodeRequest:
 		resp, err := d.disablePolicy(payload)
 		if err != nil {
-			return &nodecontrolpb.PolicyResponse{Ok: false, NodeId: payload.GetNodeId(), Error: err.Error()}, nil
+			resp = &nodecontrolpb.PolicyResponse{Ok: false, NodeId: payload.GetNodeId(), Error: err.Error()}
 		}
-		return resp, nil
+		d.replyControl(payload.GetReplyTo(), resp)
 
 	case *nodecontrolpb.StopNodeRequest:
 		if err := d.stopUnit(payload.GetNodeId(), true); err != nil {
-			return &nodecontrolpb.StopNodeResponse{Ok: false, Error: err.Error()}, nil
+			d.replyControl(payload.GetReplyTo(), &nodecontrolpb.StopNodeResponse{Ok: false, Error: err.Error()})
+			return nil
 		}
-		return &nodecontrolpb.StopNodeResponse{Ok: true}, nil
+		d.replyControl(payload.GetReplyTo(), &nodecontrolpb.StopNodeResponse{Ok: true})
 
 	case *nodecontrolpb.ListNodeStatusesRequest:
-		return d.listStatuses(), nil
+		d.replyControl(payload.GetReplyTo(), d.listStatuses())
 	}
-	return nil, nil
+	return nil
 }
 
 func (d *Daemon) listStatuses() *nodecontrolpb.ListNodeStatusesResponse {

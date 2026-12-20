@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"pneumo/pkg/actor"
@@ -119,11 +118,11 @@ func flakyFactories(t *testing.T, created map[string]int, mu *sync.Mutex) map[st
 			created[bc.ActorName]++
 			mu.Unlock()
 			return actor.Definition{
-				Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) (proto.Message, error) {
+				Handler: actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
 					if v, ok := msg.Payload.(*wrapperspb.StringValue); ok && v.GetValue() == "panic" {
 						panic("injected failure")
 					}
-					return nil, nil
+					return nil
 				}),
 			}, nil
 		},
@@ -547,7 +546,7 @@ node = "n1"
 	factories := map[string]actor.Factory{
 		"probe": func(bc actor.BuildContext) (actor.Definition, error) {
 			return actor.Definition{
-				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) (proto.Message, error) { return nil, nil }),
+				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) error { return nil }),
 				Init: func(context.Context) error {
 					record("init:" + bc.ActorName)
 					return nil
@@ -618,7 +617,7 @@ node = "n1"
 			created[bc.ActorName]++
 			mu.Unlock()
 			def := actor.Definition{
-				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) (proto.Message, error) { return nil, nil }),
+				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) error { return nil }),
 			}
 			if bc.ActorName == "b" {
 				def.Init = func(ctx context.Context) error {

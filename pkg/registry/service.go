@@ -9,8 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"google.golang.org/protobuf/proto"
-
 	"pneumo/pkg/actor"
 	registrypb "pneumo/pkg/pb/registry"
 )
@@ -72,7 +70,6 @@ func NewService(rt *actor.Runtime) *Service {
 		Mailbox:   s.mailbox,
 		Handler:   actor.HandlerFunc(s.handle),
 		Metrics:   actor.NoopMetrics{},
-		Reply:     rt.SendReply,
 	}
 	go func() {
 		defer close(s.loopDone)
@@ -89,7 +86,7 @@ func (s *Service) Close() {
 	})
 }
 
-func (s *Service) handle(_ context.Context, msg *actor.Message) (proto.Message, error) {
+func (s *Service) handle(_ context.Context, msg *actor.Message) error {
 	switch payload := msg.Payload.(type) {
 	case *bindCmd:
 		s.bind(payload)
@@ -98,6 +95,9 @@ func (s *Service) handle(_ context.Context, msg *actor.Message) (proto.Message, 
 		s.unbind(payload)
 		close(payload.done)
 	case *registrypb.LookupNameRequest:
+		if payload.GetReplyActor() == 0 {
+			return nil
+		}
 		ref, ok := s.Resolve(payload.GetName())
 		resp := &registrypb.LookupNameResponse{Found: ok}
 		if ok {
@@ -105,9 +105,14 @@ func (s *Service) handle(_ context.Context, msg *actor.Message) (proto.Message, 
 			resp.Node = ref.Node
 			resp.Actor = uint64(ref.ActorID)
 		}
-		return resp, nil
+		reply := actor.ActorRef{
+			Realm:   payload.GetReplyRealm(),
+			Node:    payload.GetReplyNode(),
+			ActorID: actor.ActorID(payload.GetReplyActor()),
+		}
+		actor.Tell(s.rt.Target(reply), resp)
 	}
-	return nil, nil
+	return nil
 }
 
 func (s *Service) bind(cmd *bindCmd) {

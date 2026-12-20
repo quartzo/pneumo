@@ -22,16 +22,33 @@ func quietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-func askCompleted(t *testing.T, target actor.Target, want uint64) (received, completed uint64) {
+func askCompleted(t *testing.T, rt *actor.Runtime, target actor.Target, want uint64) (received, completed uint64) {
 	t.Helper()
+	replyID := rt.NextActorID()
+	replyMB := rt.NewMailbox("stats-reply", rt.Epoch())
+	rt.RegisterLocal(replyID, "", "stats-reply", replyMB, actor.StateRunning)
+	defer func() {
+		replyMB.Close()
+		rt.RemoveLocal(replyID, "test")
+	}()
 	agg := pipelinepb.NewAggregatorRef(target)
 	deadline := time.Now().Add(6 * time.Second)
 	var lastErr error
 	for time.Now().Before(deadline) {
+		agg.TellSnapshot(&pipelinepb.StatsRequest{
+			ReplyRealm: rt.Realm(),
+			ReplyNode:  rt.NodeInstance(),
+			ReplyActor: uint64(replyID),
+		})
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		snap, err := agg.AskSnapshot(ctx, &pipelinepb.StatsRequest{})
+		msg, err := replyMB.Dequeue(ctx)
 		cancel()
 		if err == nil {
+			snap, ok := msg.Payload.(*pipelinepb.StatsSnapshot)
+			if !ok {
+				lastErr = fmt.Errorf("unexpected stats reply %T", msg.Payload)
+				continue
+			}
 			received, completed = snap.GetReceived(), snap.GetCompleted()
 			if completed >= want {
 				return received, completed
@@ -71,7 +88,7 @@ func TestPipelineMonolithConfigRunsSameActorsAndRestartsWorkers(t *testing.T) {
 
 	// 120 tasks, panic at indices 17, 34, 51, 68, 85, 102, 119: seven lost
 	// tasks, 113 completed results.
-	received, completed := askCompleted(t, rt.NameTarget("aggregator"), 113)
+	received, completed := askCompleted(t, rt, rt.NameTarget("aggregator"), 113)
 	if received != 113 || completed != 113 {
 		t.Fatalf("snapshot = received %d completed %d, want 113/113", received, completed)
 	}
@@ -271,7 +288,7 @@ func TestPipelineDistributedOverRedisWithSameActors(t *testing.T) {
 		}
 	}
 
-	received, completed := askCompleted(t, rtA.NameTarget("aggregator"), 40)
+	received, completed := askCompleted(t, rtA, rtA.NameTarget("aggregator"), 40)
 	if received != 40 || completed != 40 {
 		t.Fatalf("distributed snapshot = received %d completed %d, want 40/40", received, completed)
 	}

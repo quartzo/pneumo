@@ -8,8 +8,8 @@ There is no QUIC, no TLS certificate management, and no dedicated RPC/control po
 
 - **`Tell` is pure fire-and-forget.** It returns no error, status, ACK, or admission confirmation. It never waits for mailbox space, processing, Redis, or the network.
 - **The mailbox is FIFO, dynamic, and unbounded.** There is no capacity, admission rejection, load shedding, or `ErrMailboxFull`. Memory grows while production outpaces consumption.
-- **Each directed actor pair has its own unbounded publish queue and writer.** The writer waits on Redis; `Tell` only enqueues. Messages can be lost when there is no subscriber, Redis is unavailable, the actor is draining, or the target ActorID no longer exists. There is no retry or replay.
-- **`Ask` is a helper on top of `Tell`.** It sends a request with a correlation ID and reply mailbox, and waits for an application response or `ctx` timeout. It is not an ACK.
+- **Each node process has one unbounded outbound publish queue and a single writer.** The writer waits on Redis; `Tell` only enqueues. Messages can be lost when there is no subscriber, Redis is unavailable, the actor is draining, or the target ActorID no longer exists. There is no retry or replay.
+- **The core has only `Tell`.** There is no generic `Ask`/RPC layer and no reply metadata in the transport envelope. An actor protocol that needs a response defines its own reply mailbox/request fields in the message payload and sends the response as another ordinary `Tell` message.
 - **A crash belongs to the actor, not the process.** A handler panic is recovered by the actor loop; the incarnation, its ActorID, and its mailbox are retired. The supervisor actor receives `DOWN` and decides whether to restart. The node instance identity does not change; the new actor receives a new numeric ActorID.
 
 ## Identity and addressing
@@ -20,7 +20,7 @@ ActorRef = (realm, node_instance, actor_id)
 
 - **`realm`**: `uint64` derived from the **advertised Redis identity** (`redis_identity`, canonical `host:port`, lower-case, explicit port) using SHA-256 truncated to 64 bits. Scheme, credentials, and DB number are connection details and do not change the realm. `redis_identity` defaults from `redis_url`; for the local `localhost/loopback:6379` endpoint it defaults to `<hostname>:6379` so different machines do not all hash to the same realm. `0` is reserved/invalid.
 - **`node_instance`**: random non-zero `uint64` issued by the local Tower on every node launch. The node process cannot choose it; it is never reused by design, even if Redis is flushed.
-- **`actor_id`**: monotonic local `uint64`, never reused during that node instance. IDs `1` and `2` are reserved for the node-local registry and the reply inbox.
+- **`actor_id`**: monotonic local `uint64`, never reused during that node instance. ID `1` is reserved for the node-local registry; response mailboxes used by protocol-level request/reply are ordinary actor mailboxes.
 - **Node alias**: operator-facing name (`node_id` in TOML, e.g. `node-a`). It is **not** part of the mailbox identity. Each node registers `alias -> node_instance` in a small Redis hash used for boot-time dependency resolution and CLI discovery.
 - **Well-known actor names** (`worker-0`, `router`, `aggregator`, `__tower`) exist only in the node-local registry and never travel in envelopes.
 
@@ -33,8 +33,8 @@ realm=4f3c... node_instance=00ab... actor=7
 ### Local and remote delivery
 
 1. `target.realm == local.realm && target.node == local.node_instance`: direct in-memory delivery to the local mailbox; Redis is not involved.
-2. Same realm, different node instance: publish the `Envelope` on the Redis channel derived from the target mailbox.
-3. Different realm: the runtime looks up `realm -> redis://host:port` in its append-only realm route table and publishes directly on the destination Redis. Configured peers populate routes at boot; cross-realm envelopes also carry verified route hints for foreign `sender`/`reply_to` realms so replies can be routed back.
+2. Same realm, different node instance: publish the `Envelope` on the target node's single Redis channel.
+3. Different realm: the runtime looks up `realm -> redis://host:port` in its append-only realm route table and publishes directly on the destination Redis node channel. Configured peers and realm discovery populate routes; replies are ordinary messages routed the same way (the application protocol carries any reply mailbox address).
 
 ### Remote name resolution
 
@@ -85,30 +85,27 @@ node runtime
 ## Transport: Redis Pub/Sub
 
 ```text
-Redis channel = pneumo:<realm-hex>:<node-instance-hex>:<actor-id-hex>
+Redis channel = pneumo:<realm-hex>:<node-instance-hex>
 message       = serialized Envelope Protobuf
 ```
 
 Envelope:
 
 ```proto
-message ActorAddress { uint64 realm = 1; uint64 node = 2; uint64 actor = 3; }
 message Envelope {
-  ActorAddress target = 1;
-  ActorAddress sender = 2;
-  ActorAddress reply_to = 3;
-  string msg_type = 4;
-  bytes payload = 5;
-  string correlation_id = 6;
-  bytes trace_id = 7;
+  uint64 actor = 1;  // target mailbox inside the node channel
+  string msg_type = 2;
+  bytes payload = 3;
 }
 ```
 
-- Every local actor mailbox subscribes its Redis channel when registered and unsubscribes when removed.
-- A node has one local Redis Pub/Sub subscriber connection. It keeps an append-only `realm -> remoteRoute{redis_url, client}` table; publishing to another realm uses that realm's Redis client and channel. Subscriber messages are decoded and delivered into unbounded local mailboxes.
-- `Send` keys a per-pair channel by `(sender mailbox, target mailbox)`. Each pair has its own FIFO queue and writer goroutine; a slow pair writer does not block another pair's queue. Pair channels idle for 30 seconds are closed.
+- Each node has one Redis Pub/Sub channel and one subscriber connection; there are no per-actor channels or `SUBSCRIBE`/`UNSUBSCRIBE` operations per mailbox. The realm system namespace (`node-instance = 0`) has its own channel on the Tower host.
+- The node channel identifies the node; the envelope only selects the target actor/mailbox inside that node. The node decodes the envelope once and dispatches to that actor's FIFO mailbox.
+- Origin is not transport metadata: there is no `sender` field. An actor that needs to identify itself or receive a response must carry that in its protocol payload (for example `tower.proto` `GetTreeRequest.reply_to` or `nodecontrol.proto` `ReplyTarget`). Replies are ordinary `Tell` messages to an ordinary mailbox.
+- `Send(realm, node, envelope)` selects the route/channel from the target node address and enqueues the envelope into the node's single unbounded outbound FIFO queue. One writer goroutine publishes sequentially; there are no per-actor-pair queues or writers.
+- A node keeps an append-only `realm -> remoteRoute{redis_url, client}` table; publishing to another realm uses that realm's Redis client and channel. Subscriber messages are decoded and delivered into unbounded local mailboxes.
 - Redis Pub/Sub is at-most-once: messages published while no subscriber exists are lost; Redis restart/reconnect or output-buffer limits can drop messages. There is no persistence or replay.
-- Redis connection handling, memory, CPU, and the shared publish client remain shared by all pairs in a node.
+- Redis connection handling, memory, CPU, and the publish client are shared by the node.
 
 ## Realm discovery
 
@@ -133,7 +130,7 @@ It is also registered under the local name `__directory`. Node instance `0` is a
 proto/                          Protobuf contracts
 cmd/pneumo/                     CLI: tower, node policy/status, up (ad-hoc request), tree
 cmd/protoc-gen-pneumo/          generator for typed handlers and clients
-pkg/actor/                      Runtime, numeric ActorRef, Target/name, Mailbox, Tell, Ask, Loop, Monitor/DOWN
+pkg/actor/                      Runtime, numeric ActorRef, Target/name, Mailbox, Tell, Loop, Monitor/DOWN
 pkg/supervisor/                 actor supervisors, strategies, hierarchy, observable ViewStore
 pkg/registry/                   node-local registry system actor
 pkg/transport/                  Transport interface + Redis Pub/Sub implementation
@@ -239,17 +236,18 @@ Ad-hoc CLI:
 
 ### Management from actors
 
-The controller is an ordinary realm system actor mailbox, so application actors can perform the same management with `Ask`, with no special RPC channel:
+The controller is an ordinary realm system actor mailbox, so application actors can manage nodes using the same protocol messages the CLI uses. Requests that expect a response carry a `ReplyTarget` pointing to a normal mailbox; the controller sends the response back via ordinary `Tell`:
 
 ```go
-resp, err := tower.AskController(ctx, rt, &nodecontrolpb.DisableNodeRequest{
+actor.Tell(rt.Target(actor.SystemControllerRef(rt.Realm())), &nodecontrolpb.DisableNodeRequest{
     NodeId:  "node-b",
     StopNow: true,
+    ReplyTo: &nodecontrolpb.ReplyTarget{Realm: rt.Realm(), Node: rt.NodeInstance(), Actor: uint64(myMailboxID)},
 })
-// resp is *nodecontrolpb.PolicyResponse
+// response (*nodecontrolpb.PolicyResponse) arrives in myMailboxID as a normal Tell.
 ```
 
-`AskController` sends the request from the calling actor's runtime to `(realm, 0, SystemTowerControllerActorID)`; `EnableNodeRequest`, `StartNodeRequest`, `StopNodeRequest`, `DisableNodeRequest` and `ListNodeStatusesRequest` are all handled there. Access control is currently all-or-nothing within the realm.
+`EnableNodeRequest`, `StartNodeRequest`, `StopNodeRequest`, `DisableNodeRequest` and `ListNodeStatusesRequest` are all handled at `(realm, 0, SystemTowerControllerActorID)`. Request/reply correlation belongs to that protocol, not to the transport envelope. Access control is currently all-or-nothing within the realm.
 
 ## Running the PoC
 
@@ -432,7 +430,7 @@ make test
 # equivalent to: go test -race ./...
 ```
 
-Coverage includes: unbounded FIFO mailbox, numeric ActorRef, multiple names per actor, Monitor/DOWN, Ask timeout, panic isolation, supervisor strategies and escalation, multiple independent root applications, Redis Pub/Sub delivery, realm identity/hash canonicalization, per-pair publish queues, node alias directory, cross-realm routing and route hints, remote registry lookup, full-state DirectoryActor discovery, Tower-authoritative executable node launch/stop, real OS process supervision and exit detection, node restart/death with new process and `node_instance_id`, exponential backoff and stability-window reset, crash_loop limit, stop canceling pending restarts, persistent enable/disable/restart and workdir/env/user policy across Tower restarts, ad-hoc overrides, credential resolution/root-required check, actor-initiated management via Ask, duplicate-launch rejection, Tower control messages, and the distributed PoC using two independent miniredis realms.
+Coverage includes: unbounded FIFO mailbox, numeric ActorRef, multiple names per actor, Monitor/DOWN, panic isolation, supervisor strategies and escalation, multiple independent root applications, Redis Pub/Sub delivery over one node channel and single outbound queue, realm identity/hash canonicalization, node alias directory, cross-realm routing, remote registry lookup with protocol-level reply mailbox, full-state DirectoryActor discovery, Tower-authoritative executable node launch/stop, real OS process supervision and exit detection, node restart/death with new process and `node_instance_id`, exponential backoff and stability-window reset, crash_loop limit, stop canceling pending restarts, persistent enable/disable/restart and workdir/env/user policy across Tower restarts, ad-hoc overrides, credential resolution/root-required check, actor-initiated management via protocol reply targets, duplicate-launch rejection, Tower control messages, and the distributed PoC using two independent miniredis realms.
 
 ## Out of scope for v0
 

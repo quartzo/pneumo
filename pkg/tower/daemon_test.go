@@ -13,6 +13,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"pneumo/pkg/actor"
 	nodecontrolpb "pneumo/pkg/pb/nodecontrol"
@@ -305,43 +306,73 @@ func TestActorCanManageNodesThroughTowerController(t *testing.T) {
 	}()
 	appRt := actor.NewRuntime(realm, appInstance, "manager-node", appTr, actor.NoopMetrics{})
 
+	nodeTOML := nodeProcessPrefix(redisURL, "managed-by-actor", "", nil)
+	replyID := appRt.NextActorID()
+	replyMB := appRt.NewMailbox("reply", appRt.Epoch())
+	replyCh := make(chan actor.Message, 4)
+	setupActor := func(id actor.ActorID, typ string, mb *actor.Mailbox, handler actor.HandlerFunc) func() {
+		appRt.RegisterLocal(id, "", typ, mb, actor.StateStarting)
+		appRt.SetLocalState(id, actor.StateRunning)
+		ctx, cancel := context.WithCancel(context.Background())
+		loop := &actor.Loop{ActorID: id, ActorType: typ, NodeID: "manager-node", Mailbox: mb, Metrics: actor.NoopMetrics{}, Handler: handler}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = loop.Run(ctx)
+		}()
+		return func() {
+			cancel()
+			mb.Close()
+			<-done
+		}
+	}
+	cleanupReply := setupActor(replyID, "reply", replyMB, actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
+		replyCh <- *msg
+		return nil
+	}))
+	defer cleanupReply()
+
 	mgmtID := appRt.NextActorID()
-	mb := appRt.NewMailbox("manager", appRt.Epoch())
-	appRt.RegisterLocal(mgmtID, "", "manager", mb, actor.StateStarting)
-	appRt.SetLocalState(mgmtID, actor.StateRunning)
-	loopCtx, loopCancel := context.WithCancel(context.Background())
-	loop := &actor.Loop{
-		ActorID: mgmtID, ActorType: "manager", NodeID: "manager-node",
-		Mailbox: mb, Metrics: actor.NoopMetrics{}, Reply: appRt.SendReply,
-		Handler: actor.HandlerFunc(func(ctx context.Context, msg *actor.Message) (proto.Message, error) {
-			req, ok := msg.Payload.(proto.Message)
-			if !ok {
-				return nil, nil
-			}
-			return AskController(ctx, appRt, req)
-		}),
-	}
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		_ = loop.Run(loopCtx)
-	}()
-	cleanupLoop := func() {
-		loopCancel()
-		mb.Close()
-		<-loopDone
-	}
-	defer cleanupLoop()
+	mgmtMB := appRt.NewMailbox("manager", appRt.Epoch())
+	cleanupMgmt := setupActor(mgmtID, "manager", mgmtMB, actor.HandlerFunc(func(_ context.Context, msg *actor.Message) error {
+		cmd, ok := msg.Payload.(*wrapperspb.StringValue)
+		if !ok {
+			return nil
+		}
+		replyTo := &nodecontrolpb.ReplyTarget{Realm: realm, Node: appInstance, Actor: uint64(replyID)}
+		controller := appRt.Target(actor.SystemControllerRef(realm))
+		switch cmd.GetValue() {
+		case "enable":
+			actor.Tell(controller, &nodecontrolpb.EnableNodeRequest{
+				ConfigToml: nodeTOML, StartNow: true, ReplyTo: replyTo,
+			})
+		case "status":
+			actor.Tell(controller, &nodecontrolpb.ListNodeStatusesRequest{ReplyTo: replyTo})
+		case "disable":
+			actor.Tell(controller, &nodecontrolpb.DisableNodeRequest{
+				NodeId: "managed-by-actor", StopNow: true, ReplyTo: replyTo,
+			})
+		}
+		return nil
+	}))
+	defer cleanupMgmt()
 
 	mgmtTarget := appRt.Target(appRt.LocalRef(mgmtID))
-	nodeTOML := nodeProcessPrefix(redisURL, "managed-by-actor", "", nil)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	msg, err := actor.Ask(ctx, mgmtTarget, &nodecontrolpb.EnableNodeRequest{ConfigToml: nodeTOML, StartNow: true})
-	cancel()
-	if err != nil {
-		t.Fatalf("actor Ask enable: %v", err)
+	ask := func(cmd string) proto.Message {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		actor.Tell(mgmtTarget, wrapperspb.String(cmd))
+		select {
+		case msg := <-replyCh:
+			return msg.Payload.(proto.Message)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for %s reply", cmd)
+			return nil
+		}
 	}
+
+	msg := ask("enable")
 	enabled, ok := msg.(*nodecontrolpb.PolicyResponse)
 	if !ok || !enabled.GetOk() || !enabled.GetEnabled() {
 		t.Fatalf("actor enable response = %v", msg)
@@ -351,23 +382,13 @@ func TestActorCanManageNodesThroughTowerController(t *testing.T) {
 		t.Fatalf("status after actor enable = %v", status)
 	}
 
-	ctx, cancel = context.WithTimeout(context.Background(), 8*time.Second)
-	msg, err = actor.Ask(ctx, mgmtTarget, &nodecontrolpb.ListNodeStatusesRequest{})
-	cancel()
-	if err != nil {
-		t.Fatalf("actor Ask status: %v", err)
-	}
+	msg = ask("status")
 	list, ok := msg.(*nodecontrolpb.ListNodeStatusesResponse)
 	if !ok || len(list.GetNodes()) != 1 || !list.GetNodes()[0].GetRunning() {
 		t.Fatalf("actor status response = %v", msg)
 	}
 
-	ctx, cancel = context.WithTimeout(context.Background(), 8*time.Second)
-	msg, err = actor.Ask(ctx, mgmtTarget, &nodecontrolpb.DisableNodeRequest{NodeId: "managed-by-actor", StopNow: true})
-	cancel()
-	if err != nil {
-		t.Fatalf("actor Ask disable: %v", err)
-	}
+	msg = ask("disable")
 	disabled, ok := msg.(*nodecontrolpb.PolicyResponse)
 	if !ok || !disabled.GetOk() || disabled.GetEnabled() {
 		t.Fatalf("actor disable response = %v", msg)
@@ -675,7 +696,7 @@ func TestNodeHelperProcess(_ *testing.T) {
 	factories := map[string]actor.Factory{
 		"crasher": func(actor.BuildContext) (actor.Definition, error) {
 			return actor.Definition{
-				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) (proto.Message, error) {
+				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) error {
 					panic("boom")
 				}),
 			}, nil
@@ -691,8 +712,8 @@ func TestNodeHelperProcess(_ *testing.T) {
 				}
 			}
 			return actor.Definition{
-				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) (proto.Message, error) {
-					return nil, nil
+				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) error {
+					return nil
 				}),
 			}, nil
 		},

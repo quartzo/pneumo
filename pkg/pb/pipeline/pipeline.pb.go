@@ -144,6 +144,9 @@ func (x *TaskResult) GetStatus() string {
 
 type StatsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	ReplyRealm    uint64                 `protobuf:"varint,1,opt,name=reply_realm,json=replyRealm,proto3" json:"reply_realm,omitempty"`
+	ReplyNode     uint64                 `protobuf:"varint,2,opt,name=reply_node,json=replyNode,proto3" json:"reply_node,omitempty"`
+	ReplyActor    uint64                 `protobuf:"varint,3,opt,name=reply_actor,json=replyActor,proto3" json:"reply_actor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -176,6 +179,27 @@ func (x *StatsRequest) ProtoReflect() protoreflect.Message {
 // Deprecated: Use StatsRequest.ProtoReflect.Descriptor instead.
 func (*StatsRequest) Descriptor() ([]byte, []int) {
 	return file_pipeline_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *StatsRequest) GetReplyRealm() uint64 {
+	if x != nil {
+		return x.ReplyRealm
+	}
+	return 0
+}
+
+func (x *StatsRequest) GetReplyNode() uint64 {
+	if x != nil {
+		return x.ReplyNode
+	}
+	return 0
+}
+
+func (x *StatsRequest) GetReplyActor() uint64 {
+	if x != nil {
+		return x.ReplyActor
+	}
+	return 0
 }
 
 type StatsSnapshot struct {
@@ -243,19 +267,25 @@ const file_pipeline_proto_rawDesc = "" +
 	"TaskResult\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1b\n" +
 	"\tworker_id\x18\x02 \x01(\tR\bworkerId\x12\x16\n" +
-	"\x06status\x18\x03 \x01(\tR\x06status\"\x0e\n" +
-	"\fStatsRequest\"I\n" +
+	"\x06status\x18\x03 \x01(\tR\x06status\"o\n" +
+	"\fStatsRequest\x12\x1f\n" +
+	"\vreply_realm\x18\x01 \x01(\x04R\n" +
+	"replyRealm\x12\x1d\n" +
+	"\n" +
+	"reply_node\x18\x02 \x01(\x04R\treplyNode\x12\x1f\n" +
+	"\vreply_actor\x18\x03 \x01(\x04R\n" +
+	"replyActor\"I\n" +
 	"\rStatsSnapshot\x12\x1a\n" +
 	"\breceived\x18\x01 \x01(\x04R\breceived\x12\x1c\n" +
 	"\tcompleted\x18\x02 \x01(\x04R\tcompleted2H\n" +
 	"\x06Router\x12>\n" +
 	"\x05Route\x12\x1d.pneumo.pipeline.v1.TaskEvent\x1a\x16.google.protobuf.Empty2I\n" +
 	"\x06Worker\x12?\n" +
-	"\x06Handle\x12\x1d.pneumo.pipeline.v1.TaskEvent\x1a\x16.google.protobuf.Empty2\x9f\x01\n" +
+	"\x06Handle\x12\x1d.pneumo.pipeline.v1.TaskEvent\x1a\x16.google.protobuf.Empty2\x94\x01\n" +
 	"\n" +
 	"Aggregator\x12@\n" +
-	"\x06Record\x12\x1e.pneumo.pipeline.v1.TaskResult\x1a\x16.google.protobuf.Empty\x12O\n" +
-	"\bSnapshot\x12 .pneumo.pipeline.v1.StatsRequest\x1a!.pneumo.pipeline.v1.StatsSnapshotB#Z!pneumo/pkg/pb/pipeline;pipelinepbb\x06proto3"
+	"\x06Record\x12\x1e.pneumo.pipeline.v1.TaskResult\x1a\x16.google.protobuf.Empty\x12D\n" +
+	"\bSnapshot\x12 .pneumo.pipeline.v1.StatsRequest\x1a\x16.google.protobuf.EmptyB#Z!pneumo/pkg/pb/pipeline;pipelinepbb\x06proto3"
 
 var (
 	file_pipeline_proto_rawDescOnce sync.Once
@@ -285,7 +315,7 @@ var file_pipeline_proto_depIdxs = []int32{
 	4, // 4: pneumo.pipeline.v1.Router.Route:output_type -> google.protobuf.Empty
 	4, // 5: pneumo.pipeline.v1.Worker.Handle:output_type -> google.protobuf.Empty
 	4, // 6: pneumo.pipeline.v1.Aggregator.Record:output_type -> google.protobuf.Empty
-	3, // 7: pneumo.pipeline.v1.Aggregator.Snapshot:output_type -> pneumo.pipeline.v1.StatsSnapshot
+	4, // 7: pneumo.pipeline.v1.Aggregator.Snapshot:output_type -> google.protobuf.Empty
 	4, // [4:8] is the sub-list for method output_type
 	0, // [0:4] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name

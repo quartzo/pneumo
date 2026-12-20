@@ -2,12 +2,10 @@ package actor
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"testing"
 	"time"
 
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
@@ -75,7 +73,6 @@ func startTestActor(t *testing.T, rt *Runtime, name, typ string, handler Handler
 		Mailbox:   mb,
 		Handler:   handler,
 		Metrics:   NoopMetrics{},
-		Reply:     rt.SendReply,
 	}
 	done := make(chan struct{})
 	go func() {
@@ -139,8 +136,8 @@ func TestTellLocalFastPathAndNumericRefs(t *testing.T) {
 
 func TestActorCanBindMultipleWellKnownNames(t *testing.T) {
 	rt := newTestRuntime()
-	ref := startTestActor(t, rt, "worker-0", "worker", HandlerFunc(func(context.Context, *Message) (proto.Message, error) {
-		return nil, nil
+	ref := startTestActor(t, rt, "worker-0", "worker", HandlerFunc(func(context.Context, *Message) error {
+		return nil
 	}))
 	if !rt.BindName(ref.ActorID, "workers") || !rt.BindName(ref.ActorID, "pool-primary") {
 		t.Fatal("BindName failed")
@@ -165,69 +162,6 @@ func TestActorCanBindMultipleWellKnownNames(t *testing.T) {
 		if _, ok := rt.ResolveName(name); ok {
 			t.Fatalf("name %q still bound after actor removal", name)
 		}
-	}
-}
-
-func TestAskResponseAndTimeout(t *testing.T) {
-	rt := newTestRuntime()
-	release := make(chan struct{})
-	handled := make(chan struct{})
-	handler := HandlerFunc(func(_ context.Context, msg *Message) (proto.Message, error) {
-		val := msg.Payload.(*wrapperspb.StringValue).GetValue()
-		switch val {
-		case "echo":
-			return wrapperspb.String("pong"), nil
-		case "slow":
-			<-release
-			close(handled)
-			return wrapperspb.String("late"), nil
-		default:
-			return nil, nil
-		}
-	})
-	startTestActor(t, rt, "echo", "echo", handler)
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	resp, err := Ask(ctx, rt.NameTarget("echo"), wrapperspb.String("echo"))
-	cancel()
-	if err != nil {
-		t.Fatalf("Ask echo: %v", err)
-	}
-	if got := resp.(*wrapperspb.StringValue).GetValue(); got != "pong" {
-		t.Fatalf("response = %q, want pong", got)
-	}
-
-	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
-	_, err = Ask(ctx, rt.NameTarget("echo"), wrapperspb.String("slow"))
-	cancel()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Ask slow err = %v, want deadline exceeded", err)
-	}
-	close(release)
-	select {
-	case <-handled:
-	case <-time.After(time.Second):
-		t.Fatal("handler did not finish")
-	}
-	deadline := time.Now().Add(time.Second)
-	for {
-		rt.pendingMu.Lock()
-		n := len(rt.pending)
-		rt.pendingMu.Unlock()
-		if n == 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%d pending Ask entries leaked", n)
-		}
-		time.Sleep(time.Millisecond)
-	}
-
-	ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
-	_, err = Ask(ctx, rt.NameTarget("missing"), wrapperspb.String("x"))
-	cancel()
-	if err == nil {
-		t.Fatal("Ask for unbound name succeeded")
 	}
 }
 
@@ -298,7 +232,7 @@ func TestLoopRecoversPanicAndReturnsCrash(t *testing.T) {
 			ActorType: "boom",
 			NodeID:    rt.NodeID(),
 			Mailbox:   mb,
-			Handler: HandlerFunc(func(context.Context, *Message) (proto.Message, error) {
+			Handler: HandlerFunc(func(context.Context, *Message) error {
 				panic("injected failure")
 			}),
 			Metrics: NoopMetrics{},

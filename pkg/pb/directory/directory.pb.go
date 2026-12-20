@@ -78,7 +78,8 @@ func (x *RealmInfo) GetRedisUrl() string {
 // exchange full state; they never send deltas.
 type DirectoryState struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Entries       []*RealmInfo           `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
+	SenderRealm   uint64                 `protobuf:"varint,1,opt,name=sender_realm,json=senderRealm,proto3" json:"sender_realm,omitempty"`
+	Entries       []*RealmInfo           `protobuf:"bytes,2,rep,name=entries,proto3" json:"entries,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -113,6 +114,13 @@ func (*DirectoryState) Descriptor() ([]byte, []int) {
 	return file_directory_proto_rawDescGZIP(), []int{1}
 }
 
+func (x *DirectoryState) GetSenderRealm() uint64 {
+	if x != nil {
+		return x.SenderRealm
+	}
+	return 0
+}
+
 func (x *DirectoryState) GetEntries() []*RealmInfo {
 	if x != nil {
 		return x.Entries
@@ -127,9 +135,10 @@ const file_directory_proto_rawDesc = "" +
 	"\x0fdirectory.proto\x12\x13pneumo.directory.v1\">\n" +
 	"\tRealmInfo\x12\x14\n" +
 	"\x05realm\x18\x01 \x01(\x04R\x05realm\x12\x1b\n" +
-	"\tredis_url\x18\x02 \x01(\tR\bredisUrl\"J\n" +
-	"\x0eDirectoryState\x128\n" +
-	"\aentries\x18\x01 \x03(\v2\x1e.pneumo.directory.v1.RealmInfoR\aentriesB%Z#pneumo/pkg/pb/directory;directorypbb\x06proto3"
+	"\tredis_url\x18\x02 \x01(\tR\bredisUrl\"m\n" +
+	"\x0eDirectoryState\x12!\n" +
+	"\fsender_realm\x18\x01 \x01(\x04R\vsenderRealm\x128\n" +
+	"\aentries\x18\x02 \x03(\v2\x1e.pneumo.directory.v1.RealmInfoR\aentriesB%Z#pneumo/pkg/pb/directory;directorypbb\x06proto3"
 
 var (
 	file_directory_proto_rawDescOnce sync.Once

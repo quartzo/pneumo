@@ -59,26 +59,37 @@ func TestServiceAnswersLookupMessages(t *testing.T) {
 	local := rt.LocalRef(42)
 	s.BindLocal("worker-0", local, "worker")
 
-	registryRef := rt.LocalRef(actor.SystemRegistryActorID)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	msg, err := actor.Ask(ctx, rt.Target(registryRef), &registrypb.LookupNameRequest{Name: "worker-0"})
-	if err != nil {
-		t.Fatalf("lookup Ask: %v", err)
-	}
-	resp, ok := msg.(*registrypb.LookupNameResponse)
-	if !ok || !resp.GetFound() {
-		t.Fatalf("lookup response = %#v", msg)
-	}
-	if resp.GetRealm() != local.Realm || resp.GetNode() != local.Node || resp.GetActor() != uint64(local.ActorID) {
-		t.Fatalf("lookup response = %+v, want %v", resp, local)
+	replyID := rt.NextActorID()
+	replyMB := rt.NewMailbox("reply", rt.Epoch())
+	rt.RegisterLocal(replyID, "", "reply", replyMB, actor.StateRunning)
+	defer replyMB.Close()
+
+	lookup := func(name string) *registrypb.LookupNameResponse {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		actor.Tell(rt.Target(rt.LocalRef(actor.SystemRegistryActorID)), &registrypb.LookupNameRequest{
+			Name:       name,
+			ReplyRealm: rt.Realm(),
+			ReplyNode:  rt.NodeInstance(),
+			ReplyActor: uint64(replyID),
+		})
+		msg, err := replyMB.Dequeue(ctx)
+		if err != nil {
+			t.Fatalf("lookup %q: %v", name, err)
+		}
+		resp, ok := msg.Payload.(*registrypb.LookupNameResponse)
+		if !ok {
+			t.Fatalf("lookup %q response = %#v", name, msg.Payload)
+		}
+		return resp
 	}
 
-	msg, err = actor.Ask(ctx, rt.Target(registryRef), &registrypb.LookupNameRequest{Name: "missing"})
-	if err != nil {
-		t.Fatalf("lookup missing Ask: %v", err)
+	resp := lookup("worker-0")
+	if !resp.GetFound() || resp.GetRealm() != local.Realm || resp.GetNode() != local.Node || resp.GetActor() != uint64(local.ActorID) {
+		t.Fatalf("lookup response = %+v, want %v", resp, local)
 	}
-	if resp, ok := msg.(*registrypb.LookupNameResponse); !ok || resp.GetFound() {
-		t.Fatalf("missing lookup = %#v, want found=false", msg)
+	if resp := lookup("missing"); resp.GetFound() {
+		t.Fatalf("missing lookup = %+v, want found=false", resp)
 	}
 }

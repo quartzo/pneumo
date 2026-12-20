@@ -18,20 +18,20 @@ const (
 const DefaultRedisURL = "redis://127.0.0.1:6379"
 
 // Callbacks are invoked by a transport. OnEnvelope is called from the Redis
-// subscriber goroutine; the runtime callback only enqueues into the local
-// unbounded mailbox or resolves a pending Ask.
+// subscriber goroutine with the target node instance (0 for realm system
+// actors) parsed from the node channel; the runtime callback dispatches into
+// the local mailbox.
 type Callbacks struct {
-	OnEnvelope func(env *envelopepb.Envelope)
+	OnEnvelope func(node uint64, env *envelopepb.Envelope)
 }
 
-// Transport publishes envelopes to the Redis realm and manages per-mailbox
-// subscriptions. Send is fire-and-forget: it enqueues into the directed actor
-// pair's unbounded queue and never waits for Redis.
+// Transport publishes envelopes to the destination node's Redis channel.
+// Send is fire-and-forget: it enqueues into the node's single unbounded
+// publish queue and never waits for Redis.
 type Transport interface {
 	Start(ctx context.Context) error
-	Send(env *envelopepb.Envelope) bool
-	Subscribe(target *envelopepb.ActorAddress) error
-	Unsubscribe(target *envelopepb.ActorAddress)
+	Send(realm, node uint64, env *envelopepb.Envelope) bool
+	SubscribeNode(node uint64) error
 	ResolveNode(ctx context.Context, alias string) (realm, node uint64, err error)
 	ListNodes(ctx context.Context) (map[string]uint64, error)
 	InternRoute(rawURL string) error
