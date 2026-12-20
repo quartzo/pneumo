@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"pneumo/pkg/actor"
@@ -46,11 +47,15 @@ type Tower struct {
 	now       func() time.Time
 	store     *supervisor.ViewStore
 	rootSpecs []*supervisor.Spec
+	workDir   string
+	env       map[string]string
 
-	bootMu  sync.Mutex
-	booted  bool
-	roots   []*supervisor.Handle
-	closing sync.Once
+	bootMu       sync.Mutex
+	booted       bool
+	roots        []*supervisor.Handle
+	closing      sync.Once
+	shuttingDown atomic.Bool
+	rootDone     chan string
 
 	directory *directoryActor
 
@@ -106,6 +111,9 @@ func New(opts Options) (*Tower, error) {
 		now:       now,
 		store:     supervisor.NewViewStore(),
 		rootSpecs: rootSpecs,
+		workDir:   cfg.WorkDir,
+		env:       effectiveEnv(cfg.Env),
+		rootDone:  make(chan string, 1),
 	}
 	t.startAPIActor()
 	if !opts.DisableDirectory {
@@ -233,6 +241,11 @@ func prepareTree(spec *supervisor.Spec, applicationID string) {
 // Bus returns the Tower event bus, primarily for tests and embedded callers.
 func (t *Tower) Bus() *observability.EventBus { return t.bus }
 
+// RootDone reports the first application root supervisor that terminated
+// unexpectedly. The Tower host uses it to detect node failure and schedule a
+// restart; explicit Shutdown does not report here.
+func (t *Tower) RootDone() <-chan string { return t.rootDone }
+
 // Boot starts every configured application (root supervisor) concurrently.
 // Applications are independent: a root that fails to start is logged and does
 // not prevent the others from running. If every configured root fails, Boot
@@ -262,6 +275,8 @@ func (t *Tower) Boot(ctx context.Context) error {
 			BootTimeout:  t.cfg.BootTimeout.Duration,
 			DrainTimeout: t.cfg.DrainTimeout.Duration,
 			Now:          t.now,
+			WorkDir:      t.workDir,
+			Env:          t.env,
 			OnActorStarted: func(v supervisor.ActorView) {
 				t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_ActorStarted{
 					ActorStarted: &towerpb.ActorStarted{
@@ -304,6 +319,7 @@ func (t *Tower) Boot(ctx context.Context) error {
 	wg.Wait()
 
 	var started []*supervisor.Handle
+	var startedApps []string
 	var firstErr error
 	for i, res := range results {
 		if res.err != nil {
@@ -318,6 +334,7 @@ func (t *Tower) Boot(ctx context.Context) error {
 		}
 		if res.handle != nil {
 			started = append(started, res.handle)
+			startedApps = append(startedApps, t.rootSpecs[i].ID)
 		}
 	}
 	if len(t.rootSpecs) > 0 && len(started) == 0 {
@@ -325,6 +342,20 @@ func (t *Tower) Boot(ctx context.Context) error {
 	}
 	t.roots = started
 	t.booted = true
+	for i, root := range started {
+		appID := startedApps[i]
+		go func() {
+			<-root.Done()
+			if t.shuttingDown.Load() {
+				return
+			}
+			t.logger.Error("application root terminated", "application", appID)
+			select {
+			case t.rootDone <- appID:
+			default:
+			}
+		}()
+	}
 
 	t.publish(&towerpb.TowerEvent{Event: &towerpb.TowerEvent_TransportMode{
 		TransportMode: &towerpb.TransportMode{NodeId: t.cfg.NodeID, Mode: transport.ModeInMemory},
@@ -356,6 +387,7 @@ func (t *Tower) publish(ev *towerpb.TowerEvent) {
 // Tower control actor. It is idempotent.
 func (t *Tower) Shutdown() {
 	t.closing.Do(func() {
+		t.shuttingDown.Store(true)
 		t.bootMu.Lock()
 		roots := t.roots
 		t.roots = nil

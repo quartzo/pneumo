@@ -3,7 +3,9 @@ package tower
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
@@ -76,6 +78,8 @@ type Config struct {
 	MetricsAddr    string             `toml:"metrics_addr"`
 	Peers          []PeerConfig       `toml:"peers"`
 	DiscoverySeeds []string           `toml:"discovery_seeds"`
+	WorkDir        string             `toml:"work_dir"`
+	Env            map[string]string  `toml:"env"`
 	Supervisors    []SupervisorConfig `toml:"supervisor"`
 	Actors         []ActorConfig      `toml:"actor"`
 	DrainTimeout   Duration           `toml:"drain_timeout"`
@@ -245,7 +249,62 @@ func (c *Config) validate() error {
 	if err := c.validateHierarchy(); err != nil {
 		return err
 	}
+	if err := c.resolveEnvironment(); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (c *Config) resolveEnvironment() error {
+	if c.WorkDir == "" {
+		wd, err := os.Getwd()
+		if err != nil {
+			return fmt.Errorf("tower: work_dir: %w", err)
+		}
+		c.WorkDir = wd
+	} else if !filepath.IsAbs(c.WorkDir) {
+		abs, err := filepath.Abs(c.WorkDir)
+		if err != nil {
+			return fmt.Errorf("tower: work_dir: %w", err)
+		}
+		c.WorkDir = abs
+	}
+	c.WorkDir = filepath.Clean(c.WorkDir)
+	info, err := os.Stat(c.WorkDir)
+	if err != nil {
+		return fmt.Errorf("tower: work_dir %q: %w", c.WorkDir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("tower: work_dir %q is not a directory", c.WorkDir)
+	}
+	return validateEnv(c.Env)
+}
+
+func validateEnv(env map[string]string) error {
+	for key, value := range env {
+		if key == "" || strings.ContainsAny(key, "=\x00") {
+			return fmt.Errorf("tower: invalid env variable name %q", key)
+		}
+		if strings.ContainsRune(value, 0) {
+			return fmt.Errorf("tower: env %q value contains NUL", key)
+		}
+	}
+	return nil
+}
+
+// effectiveEnv returns the Tower process environment merged with node-specific
+// overrides. Each node receives an immutable snapshot in BuildContext.Env.
+func effectiveEnv(overrides map[string]string) map[string]string {
+	env := make(map[string]string)
+	for _, item := range os.Environ() {
+		if key, value, ok := strings.Cut(item, "="); ok {
+			env[key] = value
+		}
+	}
+	for key, value := range overrides {
+		env[key] = value
+	}
+	return env
 }
 
 type childRef struct {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -18,6 +19,32 @@ import (
 	"pneumo/pkg/tower"
 	"pneumo/pkg/transport"
 )
+
+type envFlag map[string]string
+
+func (e *envFlag) String() string {
+	if e == nil || len(*e) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(*e))
+	for k, v := range *e {
+		parts = append(parts, k+"="+v)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, ",")
+}
+
+func (e *envFlag) Set(raw string) error {
+	key, value, ok := strings.Cut(raw, "=")
+	if !ok || key == "" {
+		return fmt.Errorf("expected KEY=VALUE, got %q", raw)
+	}
+	if *e == nil {
+		*e = make(map[string]string)
+	}
+	(*e)[key] = value
+	return nil
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -50,8 +77,8 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   pneumo tower -c <host.toml>
-  pneumo up -c <node.toml>                 # ad-hoc StartNode request to the realm Tower
-  pneumo node enable  (--node <id> | -c <node.toml>) [--now]
+  pneumo up -c <node.toml> [--workdir DIR] [--env KEY=VALUE]...
+  pneumo node enable  (--node <id> | -c <node.toml>) [--now] [--workdir DIR] [--env KEY=VALUE]...
   pneumo node disable --node <id> [--now]
   pneumo node start   --node <id>
   pneumo node stop    --node <id>
@@ -96,6 +123,9 @@ func runTower(args []string) error {
 func runUp(args []string) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	configPath := fs.String("c", "", "path to the node TOML configuration")
+	workDir := fs.String("workdir", "", "override node working directory")
+	var envs envFlag
+	fs.Var(&envs, "env", "override node environment variable KEY=VALUE (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -116,7 +146,10 @@ func runUp(args []string) error {
 	defer stopSignals()
 
 	startCtx, cancelStart := context.WithTimeout(sigCtx, cfg.BootTimeout.Duration+10*time.Second)
-	resp, err := tower.StartNodeAdHoc(startCtx, cfg, string(raw))
+	resp, err := tower.StartNodeAdHocWithOptions(startCtx, cfg, string(raw), tower.NodeLaunchOptions{
+		WorkDir: *workDir,
+		Env:     envs,
+	})
 	cancelStart()
 	if err != nil {
 		return err
@@ -172,10 +205,21 @@ func runNodeEnable(args []string) error {
 	alias := fs.String("node", "", "node alias")
 	configPath := fs.String("c", "", "node TOML to store in the policy")
 	now := fs.Bool("now", false, "start the node immediately")
+	restart := fs.String("restart", "", "restart policy: never|on_failure|always")
+	maxRestarts := fs.Int("max-restarts", 0, "max consecutive restarts before crash_loop (0 = default)")
+	window := fs.Duration("window", 0, "stable running window that resets the failure count")
+	backoff := fs.Duration("backoff", 0, "initial restart backoff")
+	maxBackoff := fs.Duration("max-backoff", 0, "maximum restart backoff")
+	workDir := fs.String("workdir", "", "persistent node working directory override")
+	var envs envFlag
+	fs.Var(&envs, "env", "persistent node environment KEY=VALUE override (repeatable)")
 	redisURL := fs.String("redis", transport.DefaultRedisURL, "Redis URL of the realm")
 	identity := fs.String("redis-identity", "", "realm advertised identity (defaults from --redis)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *maxRestarts < 0 || *window < 0 || *backoff < 0 || *maxBackoff < 0 {
+		return errors.New("node enable: policy values must not be negative")
 	}
 	configTOML := ""
 	if *configPath != "" {
@@ -194,7 +238,15 @@ func runNodeEnable(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	resp, err := tower.EnableNode(ctx, *redisURL, id, *alias, configTOML, *now)
+	resp, err := tower.EnableNodePolicy(ctx, *redisURL, id, *alias, configTOML, tower.NodePolicy{
+		Restart:     *restart,
+		MaxRestarts: int32(*maxRestarts),
+		Window:      *window,
+		Backoff:     *backoff,
+		MaxBackoff:  *maxBackoff,
+		WorkDir:     *workDir,
+		Env:         envs,
+	}, *now)
 	if err != nil {
 		return err
 	}
@@ -311,13 +363,19 @@ func runNodeStatus(args []string) error {
 		return err
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NODE\tRUNNING\tENABLED\tINSTANCE")
+	fmt.Fprintln(w, "NODE\tRUNNING\tENABLED\tSTATE\tRESTART\tFAILURES\tRESTARTS\tNEXT\tINSTANCE")
 	for _, node := range resp.GetNodes() {
 		instance := "-"
 		if node.GetRunning() {
 			instance = fmt.Sprintf("%016x", node.GetNodeInstance())
 		}
-		fmt.Fprintf(w, "%s\t%t\t%t\t%s\n", node.GetNodeId(), node.GetRunning(), node.GetAutoStart(), instance)
+		next := "-"
+		if ms := node.GetNextRestartInMs(); ms > 0 {
+			next = (time.Duration(ms) * time.Millisecond).String()
+		}
+		fmt.Fprintf(w, "%s\t%t\t%t\t%s\t%s\t%d\t%d\t%s\t%s\n",
+			node.GetNodeId(), node.GetRunning(), node.GetAutoStart(), node.GetState(), node.GetRestart(),
+			node.GetConsecutiveFailures(), node.GetRestarts(), next, instance)
 	}
 	return w.Flush()
 }

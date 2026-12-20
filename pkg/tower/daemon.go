@@ -24,6 +24,26 @@ import (
 	"pneumo/pkg/transport"
 )
 
+const (
+	nodeRestartNever     = "never"
+	nodeRestartOnFailure = "on_failure"
+	nodeRestartAlways    = "always"
+
+	defaultNodeRestart     = nodeRestartOnFailure
+	defaultNodeMaxRestarts = 5
+	defaultNodeWindow      = 60 * time.Second
+	defaultNodeBackoff     = time.Second
+	defaultNodeMaxBackoff  = 60 * time.Second
+)
+
+const (
+	nodeStateStopped   = "stopped"
+	nodeStateRunning   = "running"
+	nodeStateBackoff   = "backoff"
+	nodeStateCrashLoop = "crash_loop"
+	nodeStateFailed    = "failed"
+)
+
 // HostConfig is the persistent boot policy of a realm Tower host.
 type HostConfig struct {
 	RedisURL       string           `toml:"redis_url"`
@@ -35,8 +55,15 @@ type HostConfig struct {
 }
 
 type HostNodePolicy struct {
-	Config    string `toml:"config"`
-	AutoStart bool   `toml:"auto_start"`
+	Config      string            `toml:"config"`
+	AutoStart   bool              `toml:"auto_start"`
+	Restart     string            `toml:"restart"`
+	MaxRestarts *int              `toml:"max_restarts"`
+	Window      Duration          `toml:"window"`
+	Backoff     Duration          `toml:"backoff"`
+	MaxBackoff  Duration          `toml:"max_backoff"`
+	WorkDir     string            `toml:"work_dir"`
+	Env         map[string]string `toml:"env"`
 }
 
 func LoadHostConfig(path string) (*HostConfig, error) {
@@ -75,6 +102,12 @@ func LoadHostConfig(path string) (*HostConfig, error) {
 		if cfg.Nodes[i].Config == "" {
 			return nil, fmt.Errorf("tower: host node policy requires config")
 		}
+		if cfg.Nodes[i].MaxRestarts != nil && *cfg.Nodes[i].MaxRestarts <= 0 {
+			return nil, fmt.Errorf("tower: host node policy %q: max_restarts must be positive", cfg.Nodes[i].Config)
+		}
+		if _, err := policyEntryFromHost("validation", "", cfg.Nodes[i]); err != nil {
+			return nil, fmt.Errorf("tower: host node policy %q: %w", cfg.Nodes[i].Config, err)
+		}
 		if !filepath.IsAbs(cfg.Nodes[i].Config) {
 			cfg.Nodes[i].Config = filepath.Join(cfg.Dir, cfg.Nodes[i].Config)
 		}
@@ -105,8 +138,14 @@ type Daemon struct {
 	controllerCancel  context.CancelFunc
 	controllerDone    chan struct{}
 
-	mu    sync.Mutex
-	units map[string]*nodeUnit
+	// opMu serializes node lifecycle operations (launch, stop, failure
+	// handling and scheduled restarts). It is always acquired before mu.
+	opMu sync.Mutex
+
+	mu     sync.Mutex
+	units  map[string]*nodeUnit
+	health map[string]*nodeHealth
+	closed bool
 
 	policyMu sync.Mutex
 	policy   map[string]*policyEntry
@@ -116,9 +155,161 @@ type Daemon struct {
 }
 
 type policyEntry struct {
-	NodeID     string `json:"node_id"`
-	ConfigTOML string `json:"config_toml"`
-	AutoStart  bool   `json:"auto_start"`
+	NodeID       string            `json:"node_id"`
+	ConfigTOML   string            `json:"config_toml"`
+	AutoStart    bool              `json:"auto_start"`
+	Restart      string            `json:"restart"`
+	MaxRestarts  int               `json:"max_restarts"`
+	WindowMS     int64             `json:"window_ms"`
+	BackoffMS    int64             `json:"backoff_ms"`
+	MaxBackoffMS int64             `json:"max_backoff_ms"`
+	WorkDir      string            `json:"work_dir,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+}
+
+type nodeLaunchOverrides struct {
+	WorkDir string
+	Env     map[string]string
+}
+
+type nodeRestartPolicy struct {
+	Restart     string
+	MaxRestarts int
+	Window      time.Duration
+	Backoff     time.Duration
+	MaxBackoff  time.Duration
+}
+
+func defaultPolicyEntry(nodeID, configTOML string, autoStart bool) *policyEntry {
+	return &policyEntry{
+		NodeID:       nodeID,
+		ConfigTOML:   configTOML,
+		AutoStart:    autoStart,
+		Restart:      defaultNodeRestart,
+		MaxRestarts:  defaultNodeMaxRestarts,
+		WindowMS:     defaultNodeWindow.Milliseconds(),
+		BackoffMS:    defaultNodeBackoff.Milliseconds(),
+		MaxBackoffMS: defaultNodeMaxBackoff.Milliseconds(),
+	}
+}
+
+func policyEntryFromHost(nodeID, configTOML string, p HostNodePolicy) (*policyEntry, error) {
+	entry := defaultPolicyEntry(nodeID, configTOML, p.AutoStart)
+	if p.Restart != "" {
+		entry.Restart = p.Restart
+	}
+	if p.MaxRestarts != nil {
+		entry.MaxRestarts = *p.MaxRestarts
+	}
+	if p.Window.Duration != 0 {
+		if p.Window.Duration < time.Millisecond {
+			return nil, fmt.Errorf("window must be at least 1ms")
+		}
+		entry.WindowMS = p.Window.Duration.Milliseconds()
+	}
+	if p.Backoff.Duration != 0 {
+		if p.Backoff.Duration < time.Millisecond {
+			return nil, fmt.Errorf("backoff must be at least 1ms")
+		}
+		entry.BackoffMS = p.Backoff.Duration.Milliseconds()
+	}
+	if p.MaxBackoff.Duration != 0 {
+		if p.MaxBackoff.Duration < time.Millisecond {
+			return nil, fmt.Errorf("max_backoff must be at least 1ms")
+		}
+		entry.MaxBackoffMS = p.MaxBackoff.Duration.Milliseconds()
+	}
+	entry.WorkDir = p.WorkDir
+	if len(p.Env) > 0 {
+		entry.Env = make(map[string]string, len(p.Env))
+		for k, v := range p.Env {
+			entry.Env[k] = v
+		}
+	}
+	if err := entry.normalize(); err != nil {
+		return nil, err
+	}
+	return entry, nil
+}
+
+func (e *policyEntry) normalize() error {
+	if e.Restart == "" {
+		e.Restart = defaultNodeRestart
+	}
+	switch e.Restart {
+	case nodeRestartNever, nodeRestartOnFailure, nodeRestartAlways:
+	default:
+		return fmt.Errorf("invalid restart policy %q (want never, on_failure, or always)", e.Restart)
+	}
+	if e.MaxRestarts == 0 {
+		e.MaxRestarts = defaultNodeMaxRestarts
+	} else if e.MaxRestarts < 0 {
+		return fmt.Errorf("max_restarts must be positive")
+	}
+	if e.WindowMS == 0 {
+		e.WindowMS = defaultNodeWindow.Milliseconds()
+	} else if e.WindowMS < 0 {
+		return fmt.Errorf("window_ms must be positive")
+	}
+	if e.BackoffMS == 0 {
+		e.BackoffMS = defaultNodeBackoff.Milliseconds()
+	} else if e.BackoffMS < 0 {
+		return fmt.Errorf("backoff_ms must be positive")
+	}
+	if e.MaxBackoffMS == 0 {
+		e.MaxBackoffMS = defaultNodeMaxBackoff.Milliseconds()
+	} else if e.MaxBackoffMS < 0 {
+		return fmt.Errorf("max_backoff_ms must be positive")
+	}
+	if e.MaxBackoffMS < e.BackoffMS {
+		return fmt.Errorf("max_backoff_ms must be >= backoff_ms")
+	}
+	return validateEnv(e.Env)
+}
+
+func (e *policyEntry) launchOverrides() nodeLaunchOverrides {
+	out := nodeLaunchOverrides{WorkDir: e.WorkDir}
+	if len(e.Env) > 0 {
+		out.Env = make(map[string]string, len(e.Env))
+		for k, v := range e.Env {
+			out.Env[k] = v
+		}
+	}
+	return out
+}
+
+func (e *policyEntry) restartPolicy() nodeRestartPolicy {
+	return nodeRestartPolicy{
+		Restart:     e.Restart,
+		MaxRestarts: e.MaxRestarts,
+		Window:      time.Duration(e.WindowMS) * time.Millisecond,
+		Backoff:     time.Duration(e.BackoffMS) * time.Millisecond,
+		MaxBackoff:  time.Duration(e.MaxBackoffMS) * time.Millisecond,
+	}
+}
+
+func (e *policyEntry) clone() *policyEntry {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	if len(e.Env) > 0 {
+		cp.Env = make(map[string]string, len(e.Env))
+		for k, v := range e.Env {
+			cp.Env[k] = v
+		}
+	}
+	return &cp
+}
+
+type nodeHealth struct {
+	state       string
+	failures    int
+	restarts    int
+	nextRestart time.Time
+	timer       *time.Timer
+	stableTimer *time.Timer
+	gen         uint64
 }
 
 type nodeUnit struct {
@@ -130,6 +321,8 @@ type nodeUnit struct {
 	metricsSrv   *http.Server
 	metricsLn    net.Listener
 	cancel       context.CancelFunc
+	stopCh       chan struct{}
+	stopOnce     sync.Once
 }
 
 func NewDaemon(host *HostConfig, factories map[string]actor.Factory, logger *slog.Logger) (*Daemon, error) {
@@ -163,6 +356,7 @@ func NewDaemon(host *HostConfig, factories map[string]actor.Factory, logger *slo
 		now:       time.Now,
 		tr:        tr,
 		units:     make(map[string]*nodeUnit),
+		health:    make(map[string]*nodeHealth),
 		policy:    make(map[string]*policyEntry),
 		ready:     make(chan struct{}),
 	}, nil
@@ -222,13 +416,18 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.log.Error("host policy: invalid node config", "config", policy.Config, "err", err)
 			continue
 		}
+		entry, err := policyEntryFromHost(cfg.NodeID, string(raw), policy)
+		if err != nil {
+			d.log.Error("host policy: invalid node policy", "config", policy.Config, "err", err)
+			continue
+		}
 		d.policyMu.Lock()
 		if existing, exists := d.policy[cfg.NodeID]; exists {
 			// Static host policy is the authoritative unit definition; the
-			// policy sidecar only overrides its enabled/auto_start state.
+			// policy sidecar overrides its enable/restart policy state.
 			existing.ConfigTOML = string(raw)
 		} else {
-			d.policy[cfg.NodeID] = &policyEntry{NodeID: cfg.NodeID, ConfigTOML: string(raw), AutoStart: policy.AutoStart}
+			d.policy[cfg.NodeID] = entry
 		}
 		d.policyMu.Unlock()
 	}
@@ -236,15 +435,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	autoStart := make([]*policyEntry, 0, len(d.policy))
 	for _, entry := range d.policy {
 		if entry.AutoStart {
-			cp := *entry
-			autoStart = append(autoStart, &cp)
+			autoStart = append(autoStart, entry.clone())
 		}
 	}
 	d.policyMu.Unlock()
+	sort.Slice(autoStart, func(i, j int) bool { return autoStart[i].NodeID < autoStart[j].NodeID })
 	for _, entry := range autoStart {
-		if _, err := d.startUnit(runCtx, entry.ConfigTOML); err != nil {
-			d.log.Error("host policy: auto-start failed", "node_id", entry.NodeID, "err", err)
-		}
+		d.autoStartNode(entry)
 	}
 	d.readyOnce.Do(func() { close(d.ready) })
 
@@ -253,8 +450,36 @@ func (d *Daemon) Run(ctx context.Context) error {
 	return nil
 }
 
-func (d *Daemon) shutdown(runCtx context.Context) {
+func (d *Daemon) autoStartNode(entry *policyEntry) {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	if _, err := d.startUnitOp(context.Background(), entry.ConfigTOML, false, entry.launchOverrides()); err != nil {
+		d.log.Error("host policy: auto-start failed", "node_id", entry.NodeID, "err", err)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.closed {
+			return
+		}
+		rs := d.healthForLocked(entry.NodeID)
+		d.scheduleFailureLocked(entry.NodeID, entry, rs, "auto-start: "+err.Error())
+	}
+}
+
+func (d *Daemon) shutdown(_ context.Context) {
+	d.opMu.Lock()
 	d.mu.Lock()
+	d.closed = true
+	for _, rs := range d.health {
+		if rs.timer != nil {
+			rs.timer.Stop()
+			rs.timer = nil
+		}
+		if rs.stableTimer != nil {
+			rs.stableTimer.Stop()
+			rs.stableTimer = nil
+		}
+		rs.gen++
+	}
 	aliases := make([]string, 0, len(d.units))
 	for alias := range d.units {
 		aliases = append(aliases, alias)
@@ -262,10 +487,12 @@ func (d *Daemon) shutdown(runCtx context.Context) {
 	d.mu.Unlock()
 	sort.Strings(aliases)
 	for _, alias := range aliases {
-		if err := d.stopUnit(alias); err != nil {
+		if err := d.stopUnitOp(alias, false); err != nil {
 			d.log.Error("stop node failed", "node_id", alias, "err", err)
 		}
 	}
+	d.opMu.Unlock()
+
 	if d.dir != nil {
 		d.dir.close()
 	}
@@ -288,14 +515,16 @@ func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) (proto.Mes
 	switch payload := msg.Payload.(type) {
 	case *nodecontrolpb.StartNodeRequest:
 		configTOML := payload.GetConfigToml()
+		overrides := nodeLaunchOverrides{WorkDir: payload.GetWorkDir(), Env: payload.GetEnv()}
 		if configTOML == "" {
 			entry := d.policyFor(payload.GetNodeId())
 			if entry == nil {
 				return &nodecontrolpb.StartNodeResponse{Ok: false, Error: fmt.Sprintf("node %q is not configured", payload.GetNodeId())}, nil
 			}
 			configTOML = entry.ConfigTOML
+			overrides = entry.launchOverrides()
 		}
-		unit, err := d.startUnit(context.Background(), configTOML)
+		unit, err := d.startUnit(context.Background(), configTOML, true, overrides)
 		if err != nil {
 			return &nodecontrolpb.StartNodeResponse{Ok: false, Error: err.Error()}, nil
 		}
@@ -316,56 +545,138 @@ func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) (proto.Mes
 		return resp, nil
 
 	case *nodecontrolpb.StopNodeRequest:
-		if err := d.stopUnit(payload.GetNodeId()); err != nil {
+		if err := d.stopUnit(payload.GetNodeId(), true); err != nil {
 			return &nodecontrolpb.StopNodeResponse{Ok: false, Error: err.Error()}, nil
 		}
 		return &nodecontrolpb.StopNodeResponse{Ok: true}, nil
 
 	case *nodecontrolpb.ListNodeStatusesRequest:
-		d.mu.Lock()
-		running := make(map[string]*nodeUnit, len(d.units))
-		for alias, u := range d.units {
-			running[alias] = u
-		}
-		d.mu.Unlock()
-		d.policyMu.Lock()
-		statuses := make(map[string]*nodecontrolpb.NodeStatus, len(running)+len(d.policy))
-		for alias, entry := range d.policy {
-			statuses[alias] = &nodecontrolpb.NodeStatus{
-				NodeId:    alias,
-				AutoStart: entry.AutoStart,
-			}
-		}
-		for alias, u := range running {
-			status := statuses[alias]
-			if status == nil {
-				status = &nodecontrolpb.NodeStatus{NodeId: alias}
-				statuses[alias] = status
-			}
-			status.NodeInstance = u.nodeInstance
-			status.Running = true
-		}
-		d.policyMu.Unlock()
-		aliases := make([]string, 0, len(statuses))
-		for alias := range statuses {
-			aliases = append(aliases, alias)
-		}
-		sort.Strings(aliases)
-		resp := &nodecontrolpb.ListNodeStatusesResponse{}
-		for _, alias := range aliases {
-			resp.Nodes = append(resp.Nodes, statuses[alias])
-		}
-		return resp, nil
+		return d.listStatuses(), nil
 	}
 	return nil, nil
 }
 
-// startUnit parses the node TOML, enforces the daemon realm, allocates a fresh
-// node_instance_id, and starts the node runtime in-process. The node cannot
-// choose its instance identity or bypass this launcher.
-func (d *Daemon) startUnit(ctx context.Context, configTOML string) (*nodeUnit, error) {
+func (d *Daemon) listStatuses() *nodecontrolpb.ListNodeStatusesResponse {
+	now := d.now()
+	d.mu.Lock()
+	running := make(map[string]*nodeUnit, len(d.units))
+	for alias, u := range d.units {
+		running[alias] = u
+	}
+	health := make(map[string]nodeHealth, len(d.health))
+	for alias, rs := range d.health {
+		cp := *rs
+		cp.timer = nil
+		cp.stableTimer = nil
+		health[alias] = cp
+	}
+	d.mu.Unlock()
+	d.policyMu.Lock()
+	policies := make(map[string]policyEntry, len(d.policy))
+	for alias, entry := range d.policy {
+		policies[alias] = *entry
+	}
+	d.policyMu.Unlock()
+
+	aliases := make(map[string]struct{}, len(running)+len(health)+len(policies))
+	for alias := range running {
+		aliases[alias] = struct{}{}
+	}
+	for alias := range health {
+		aliases[alias] = struct{}{}
+	}
+	for alias := range policies {
+		aliases[alias] = struct{}{}
+	}
+	names := make([]string, 0, len(aliases))
+	for alias := range aliases {
+		names = append(names, alias)
+	}
+	sort.Strings(names)
+	resp := &nodecontrolpb.ListNodeStatusesResponse{}
+	for _, alias := range names {
+		status := &nodecontrolpb.NodeStatus{
+			NodeId:  alias,
+			State:   nodeStateStopped,
+			Restart: nodeRestartNever,
+		}
+		if entry, ok := policies[alias]; ok {
+			status.AutoStart = entry.AutoStart
+			rp := entry.restartPolicy()
+			status.Restart = rp.Restart
+			status.MaxRestarts = int32(rp.MaxRestarts)
+		}
+		if u := running[alias]; u != nil {
+			status.Running = true
+			status.NodeInstance = u.nodeInstance
+			status.State = nodeStateRunning
+		}
+		if h, ok := health[alias]; ok {
+			if h.state != "" {
+				status.State = h.state
+			}
+			status.ConsecutiveFailures = uint32(h.failures)
+			status.Restarts = uint32(h.restarts)
+			if h.state == nodeStateBackoff && !h.nextRestart.IsZero() {
+				if wait := h.nextRestart.Sub(now); wait > 0 {
+					status.NextRestartInMs = wait.Milliseconds()
+				}
+			}
+		}
+		resp.Nodes = append(resp.Nodes, status)
+	}
+	return resp
+}
+
+func (d *Daemon) healthForLocked(alias string) *nodeHealth {
+	rs := d.health[alias]
+	if rs == nil {
+		rs = &nodeHealth{state: nodeStateStopped}
+		d.health[alias] = rs
+	}
+	return rs
+}
+
+func (d *Daemon) resetTimersLocked(rs *nodeHealth) {
+	if rs.timer != nil {
+		rs.timer.Stop()
+		rs.timer = nil
+	}
+	if rs.stableTimer != nil {
+		rs.stableTimer.Stop()
+		rs.stableTimer = nil
+	}
+	rs.gen++
+}
+
+// startUnit launches a node under the lifecycle lock.
+func (d *Daemon) startUnit(ctx context.Context, configTOML string, manual bool, overrides nodeLaunchOverrides) (*nodeUnit, error) {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	return d.startUnitOp(ctx, configTOML, manual, overrides)
+}
+
+// startUnitOp parses the node TOML, enforces the daemon realm, allocates a
+// fresh node_instance_id, and starts the node runtime in-process. The node
+// cannot choose its instance identity or bypass this launcher. The caller must
+// hold opMu.
+func (d *Daemon) startUnitOp(ctx context.Context, configTOML string, manual bool, overrides nodeLaunchOverrides) (*nodeUnit, error) {
 	cfg, err := ParseConfig(configTOML)
 	if err != nil {
+		return nil, err
+	}
+	if overrides.WorkDir != "" {
+		cfg.WorkDir = overrides.WorkDir
+	}
+	if len(overrides.Env) > 0 {
+		if cfg.Env == nil {
+			cfg.Env = make(map[string]string, len(overrides.Env))
+		}
+		for k, v := range overrides.Env {
+			cfg.Env[k] = v
+		}
+	}
+	if err := cfg.resolveEnvironment(); err != nil {
 		return nil, err
 	}
 	realm, err := transport.RedisRealmFromIdentity(cfg.RedisIdentity)
@@ -379,9 +690,13 @@ func (d *Daemon) startUnit(ctx context.Context, configTOML string) (*nodeUnit, e
 	// another Redis or choose another advertised identity.
 	cfg.RedisURL = d.host.RedisURL
 	cfg.RedisIdentity = d.host.RedisIdentity
+	policy := d.policyFor(cfg.NodeID)
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.closed {
+		return nil, fmt.Errorf("tower is shutting down")
+	}
 	if _, exists := d.units[cfg.NodeID]; exists {
 		return nil, fmt.Errorf("node %q is already running", cfg.NodeID)
 	}
@@ -444,6 +759,7 @@ func (d *Daemon) startUnit(ctx context.Context, configTOML string) (*nodeUnit, e
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
 		_ = metricsSrv.Shutdown(ctx2)
 		cancel2()
+		_ = ln.Close()
 		_ = tr.Close()
 		cancelUnit()
 		return nil, err
@@ -457,32 +773,231 @@ func (d *Daemon) startUnit(ctx context.Context, configTOML string) (*nodeUnit, e
 		metricsSrv:   metricsSrv,
 		metricsLn:    ln,
 		cancel:       cancelUnit,
+		stopCh:       make(chan struct{}),
 	}
 	d.units[cfg.NodeID] = u
+	rs := d.healthForLocked(cfg.NodeID)
+	d.resetTimersLocked(rs)
+	rs.state = nodeStateRunning
+	rs.nextRestart = time.Time{}
+	if manual {
+		rs.failures = 0
+	}
+	if policy != nil {
+		rp := policy.restartPolicy()
+		if rp.Restart != nodeRestartNever && rp.Window > 0 {
+			gen := rs.gen
+			window := rp.Window
+			rs.stableTimer = time.AfterFunc(window, func() { d.onStableTimer(cfg.NodeID, u, gen) })
+		}
+	}
+	go d.watchUnit(u)
 	d.log.Info("node launched by tower", "node_id", cfg.NodeID, "node_instance_id", nodeInstance)
 	return u, nil
 }
 
-func (d *Daemon) stopUnit(alias string) error {
+func (d *Daemon) watchUnit(u *nodeUnit) {
+	select {
+	case appID := <-u.tower.RootDone():
+		d.handleUnitFailure(u, "application "+appID+" terminated")
+	case <-u.stopCh:
+	}
+}
+
+func (d *Daemon) onStableTimer(alias string, u *nodeUnit, gen uint64) {
 	d.mu.Lock()
-	u, ok := d.units[alias]
-	if ok {
-		delete(d.units, alias)
+	defer d.mu.Unlock()
+	if d.units[alias] != u {
+		return
+	}
+	rs := d.health[alias]
+	if rs == nil || rs.gen != gen || rs.state != nodeStateRunning {
+		return
+	}
+	rs.stableTimer = nil
+	rs.failures = 0
+	d.log.Info("node stable; failure counter reset", "node_id", alias)
+}
+
+func (d *Daemon) handleUnitFailure(u *nodeUnit, reason string) {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
+	d.mu.Lock()
+	if d.closed || d.units[u.alias] != u {
+		d.mu.Unlock()
+		return
+	}
+	delete(d.units, u.alias)
+	rs := d.healthForLocked(u.alias)
+	d.resetTimersLocked(rs)
+	rs.state = nodeStateFailed
+	d.mu.Unlock()
+
+	d.teardownUnit(u)
+	d.log.Error("node unit failed", "node_id", u.alias, "node_instance_id", u.nodeInstance, "reason", reason)
+
+	policy := d.policyFor(u.alias)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
+	rs = d.healthForLocked(u.alias)
+	if policy == nil {
+		rs.state = nodeStateFailed
+		return
+	}
+	d.scheduleFailureLocked(u.alias, policy, rs, reason)
+}
+
+func (d *Daemon) scheduleFailureLocked(alias string, policy *policyEntry, rs *nodeHealth, reason string) {
+	rp := policy.restartPolicy()
+	if rp.Restart == nodeRestartNever {
+		rs.state = nodeStateFailed
+		rs.nextRestart = time.Time{}
+		return
+	}
+	rs.failures++
+	if rs.failures > rp.MaxRestarts {
+		rs.state = nodeStateCrashLoop
+		rs.nextRestart = time.Time{}
+		d.log.Error("node restart limit reached; entering crash_loop",
+			"node_id", alias, "failures", rs.failures, "max_restarts", rp.MaxRestarts, "reason", reason)
+		return
+	}
+	delay := nodeBackoffDelay(rp.Backoff, rp.MaxBackoff, rs.failures)
+	d.resetTimersLocked(rs)
+	rs.state = nodeStateBackoff
+	rs.nextRestart = d.now().Add(delay)
+	gen := rs.gen
+	rs.timer = time.AfterFunc(delay, func() { d.onRestartTimer(alias, gen) })
+	d.log.Warn("node restart scheduled",
+		"node_id", alias, "failures", rs.failures, "delay", delay, "reason", reason)
+}
+
+func nodeBackoffDelay(base, max time.Duration, failures int) time.Duration {
+	if base <= 0 {
+		base = defaultNodeBackoff
+	}
+	if max <= 0 {
+		max = defaultNodeMaxBackoff
+	}
+	if max < base {
+		max = base
+	}
+	delay := base
+	for i := 1; i < failures; i++ {
+		if delay >= max/2 {
+			return max
+		}
+		delay *= 2
+	}
+	if delay > max {
+		return max
+	}
+	return delay
+}
+
+func (d *Daemon) onRestartTimer(alias string, gen uint64) {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	rs := d.health[alias]
+	if rs == nil || rs.gen != gen || rs.state != nodeStateBackoff {
+		d.mu.Unlock()
+		return
+	}
+	rs.timer = nil
+	d.mu.Unlock()
+
+	policy := d.policyFor(alias)
+	if policy == nil {
+		d.mu.Lock()
+		if rs := d.health[alias]; rs != nil && rs.gen == gen {
+			rs.state = nodeStateStopped
+		}
+		d.mu.Unlock()
+		return
+	}
+	_, err := d.startUnitOp(context.Background(), policy.ConfigTOML, false, policy.launchOverrides())
+	if err != nil {
+		d.log.Error("node restart failed", "node_id", alias, "err", err)
+		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			return
+		}
+		rs := d.health[alias]
+		if rs == nil || rs.gen != gen {
+			d.mu.Unlock()
+			return
+		}
+		d.scheduleFailureLocked(alias, policy, rs, "restart: "+err.Error())
+		d.mu.Unlock()
+		return
+	}
+	d.mu.Lock()
+	if rs := d.health[alias]; rs != nil && rs.state == nodeStateRunning {
+		rs.restarts++
 	}
 	d.mu.Unlock()
-	if !ok {
+}
+
+// stopUnit stops a running node or cancels a pending backoff restart.
+func (d *Daemon) stopUnit(alias string, strict bool) error {
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	return d.stopUnitOp(alias, strict)
+}
+
+func (d *Daemon) stopUnitOp(alias string, strict bool) error {
+	d.mu.Lock()
+	u := d.units[alias]
+	if u != nil {
+		delete(d.units, alias)
+	}
+	rs := d.health[alias]
+	pending := rs != nil && (rs.timer != nil || rs.state == nodeStateBackoff || rs.state == nodeStateCrashLoop)
+	if rs != nil {
+		d.resetTimersLocked(rs)
+		rs.state = nodeStateStopped
+		rs.failures = 0
+		rs.nextRestart = time.Time{}
+	}
+	d.mu.Unlock()
+	if u != nil {
+		d.teardownUnit(u)
+		d.log.Info("node stopped by tower", "node_id", alias)
+		return nil
+	}
+	if pending {
+		d.log.Info("node stopped; pending restart canceled", "node_id", alias)
+		return nil
+	}
+	if strict {
 		return fmt.Errorf("node %q is not running", alias)
 	}
-	u.tower.Shutdown()
-	u.registry.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	_ = u.metricsSrv.Shutdown(ctx)
-	cancel()
-	_ = u.metricsLn.Close()
-	_ = u.tr.Close()
-	u.cancel()
-	d.log.Info("node stopped by tower", "node_id", alias)
 	return nil
+}
+
+func (d *Daemon) teardownUnit(u *nodeUnit) {
+	u.stopOnce.Do(func() {
+		close(u.stopCh)
+		u.tower.Shutdown()
+		u.registry.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = u.metricsSrv.Shutdown(ctx)
+		cancel()
+		_ = u.metricsLn.Close()
+		_ = u.tr.Close()
+		u.cancel()
+	})
 }
 
 // ---- Persistent policy ------------------------------------------------------
@@ -506,9 +1021,14 @@ func (d *Daemon) loadPolicy() {
 	}
 	d.policyMu.Lock()
 	for _, entry := range entries {
-		if entry != nil && entry.NodeID != "" {
-			d.policy[entry.NodeID] = entry
+		if entry == nil || entry.NodeID == "" {
+			continue
 		}
+		if err := entry.normalize(); err != nil {
+			d.log.Error("invalid policy entry", "node_id", entry.NodeID, "err", err)
+			continue
+		}
+		d.policy[entry.NodeID] = entry
 	}
 	d.policyMu.Unlock()
 }
@@ -536,53 +1056,93 @@ func (d *Daemon) savePolicyLocked() error {
 func (d *Daemon) policyFor(nodeID string) *policyEntry {
 	d.policyMu.Lock()
 	defer d.policyMu.Unlock()
-	if entry, ok := d.policy[nodeID]; ok {
-		cp := *entry
-		return &cp
-	}
-	return nil
+	return d.policy[nodeID].clone()
 }
 
 func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontrolpb.PolicyResponse, error) {
-	d.policyMu.Lock()
-	nodeID := req.GetNodeId()
-	var entry *policyEntry
+	var cfg *Config
 	if req.GetConfigToml() != "" {
-		cfg, err := ParseConfig(req.GetConfigToml())
+		var err error
+		cfg, err = ParseConfig(req.GetConfigToml())
 		if err != nil {
-			d.policyMu.Unlock()
 			return nil, err
 		}
-		if nodeID != "" && nodeID != cfg.NodeID {
-			d.policyMu.Unlock()
-			return nil, fmt.Errorf("node_id %q does not match config node_id %q", nodeID, cfg.NodeID)
+		if req.GetNodeId() != "" && req.GetNodeId() != cfg.NodeID {
+			return nil, fmt.Errorf("node_id %q does not match config node_id %q", req.GetNodeId(), cfg.NodeID)
 		}
 		realm, err := transport.RedisRealmFromIdentity(cfg.RedisIdentity)
 		if err != nil {
-			d.policyMu.Unlock()
 			return nil, err
 		}
 		if realm != d.realm {
-			d.policyMu.Unlock()
 			return nil, fmt.Errorf("node %q belongs to another realm", cfg.NodeID)
 		}
+	}
+
+	d.policyMu.Lock()
+	nodeID := req.GetNodeId()
+	if cfg != nil {
 		nodeID = cfg.NodeID
-		entry = &policyEntry{NodeID: nodeID, ConfigTOML: req.GetConfigToml(), AutoStart: true}
-		d.policy[nodeID] = entry
+	}
+	if nodeID == "" {
+		d.policyMu.Unlock()
+		return nil, fmt.Errorf("node_id or config_toml is required")
+	}
+	old := d.policy[nodeID].clone()
+	var entry *policyEntry
+	if cfg != nil {
+		entry = defaultPolicyEntry(nodeID, req.GetConfigToml(), true)
 	} else {
 		existing, ok := d.policy[nodeID]
 		if !ok {
 			d.policyMu.Unlock()
 			return nil, fmt.Errorf("node %q has no stored config; pass config_toml", nodeID)
 		}
-		existing.AutoStart = true
-		entry = existing
+		entry = existing.clone()
+		entry.AutoStart = true
 	}
+	if req.GetRestart() != "" {
+		entry.Restart = req.GetRestart()
+	}
+	if req.GetMaxRestarts() != 0 {
+		entry.MaxRestarts = int(req.GetMaxRestarts())
+	}
+	if req.GetWindowMs() != 0 {
+		entry.WindowMS = req.GetWindowMs()
+	}
+	if req.GetBackoffMs() != 0 {
+		entry.BackoffMS = req.GetBackoffMs()
+	}
+	if req.GetMaxBackoffMs() != 0 {
+		entry.MaxBackoffMS = req.GetMaxBackoffMs()
+	}
+	if req.GetWorkDir() != "" {
+		entry.WorkDir = req.GetWorkDir()
+	}
+	if len(req.GetEnv()) > 0 {
+		if entry.Env == nil {
+			entry.Env = make(map[string]string, len(req.GetEnv()))
+		}
+		for k, v := range req.GetEnv() {
+			entry.Env[k] = v
+		}
+	}
+	if err := entry.normalize(); err != nil {
+		d.policyMu.Unlock()
+		return nil, err
+	}
+	d.policy[nodeID] = entry
 	if err := d.savePolicyLocked(); err != nil {
+		if old != nil {
+			d.policy[nodeID] = old
+		} else {
+			delete(d.policy, nodeID)
+		}
 		d.policyMu.Unlock()
 		return nil, err
 	}
 	cfgTOML := entry.ConfigTOML
+	overrides := entry.launchOverrides()
 	d.policyMu.Unlock()
 
 	resp := &nodecontrolpb.PolicyResponse{Ok: true, NodeId: nodeID, Enabled: true}
@@ -591,7 +1151,7 @@ func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontro
 		_, running := d.units[nodeID]
 		d.mu.Unlock()
 		if !running {
-			if _, err := d.startUnit(context.Background(), cfgTOML); err != nil {
+			if _, err := d.startUnit(context.Background(), cfgTOML, true, overrides); err != nil {
 				resp.Ok = false
 				resp.Error = "policy enabled, but start failed: " + err.Error()
 			}
@@ -603,13 +1163,15 @@ func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontro
 func (d *Daemon) disablePolicy(req *nodecontrolpb.DisableNodeRequest) (*nodecontrolpb.PolicyResponse, error) {
 	nodeID := req.GetNodeId()
 	d.policyMu.Lock()
-	entry, ok := d.policy[nodeID]
+	existing, ok := d.policy[nodeID]
 	if !ok {
 		d.policyMu.Unlock()
 		return nil, fmt.Errorf("node %q has no policy entry", nodeID)
 	}
-	entry.AutoStart = false
+	old := existing.clone()
+	existing.AutoStart = false
 	if err := d.savePolicyLocked(); err != nil {
+		d.policy[nodeID] = old
 		d.policyMu.Unlock()
 		return nil, err
 	}
@@ -617,14 +1179,9 @@ func (d *Daemon) disablePolicy(req *nodecontrolpb.DisableNodeRequest) (*nodecont
 
 	resp := &nodecontrolpb.PolicyResponse{Ok: true, NodeId: nodeID, Enabled: false}
 	if req.GetStopNow() {
-		d.mu.Lock()
-		_, running := d.units[nodeID]
-		d.mu.Unlock()
-		if running {
-			if err := d.stopUnit(nodeID); err != nil {
-				resp.Ok = false
-				resp.Error = "policy disabled, but stop failed: " + err.Error()
-			}
+		if err := d.stopUnit(nodeID, false); err != nil {
+			resp.Ok = false
+			resp.Error = "policy disabled, but stop failed: " + err.Error()
 		}
 	}
 	return resp, nil

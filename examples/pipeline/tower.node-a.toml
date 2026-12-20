@@ -5,3 +5,8 @@ discovery_seeds = ["redis://127.0.0.1:6380"]
 [[node]]
 config = "pneumo.node-a.toml"
 auto_start = true
+restart = "on_failure"
+max_restarts = 5
+window = "60s"
+backoff = "1s"
+max_backoff = "60s"

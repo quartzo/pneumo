@@ -22,6 +22,8 @@ type Options struct {
 	BootTimeout  time.Duration
 	DrainTimeout time.Duration
 	Now          func() time.Time
+	WorkDir      string
+	Env          map[string]string
 
 	// Observability callbacks; supervision never depends on them.
 	OnActorStarted func(ActorView)
@@ -336,6 +338,8 @@ func (s *Supervisor) startActorChild(child *childState) error {
 		Index:     spec.Index,
 		Params:    spec.Params,
 		Deps:      spec.Deps,
+		WorkDir:   s.opts.WorkDir,
+		Env:       cloneEnv(s.opts.Env),
 	})
 	if err == nil && def.Handler == nil {
 		err = fmt.Errorf("factory returned no handler")
@@ -714,6 +718,17 @@ func waitDone(done <-chan struct{}, timeout time.Duration) bool {
 	case <-timer.C:
 		return false
 	}
+}
+
+func cloneEnv(env map[string]string) map[string]string {
+	if len(env) == 0 {
+		return map[string]string{}
+	}
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		out[k] = v
+	}
+	return out
 }
 
 func safeBuild(factory actor.Factory, bc actor.BuildContext) (def actor.Definition, err error) {

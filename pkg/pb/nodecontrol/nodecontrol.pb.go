@@ -24,9 +24,12 @@ const (
 // Requests handled by the realm Tower controller at the reserved system
 // mailbox (realm, 0, SystemTowerControllerActorID).
 type StartNodeRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ConfigToml    string                 `protobuf:"bytes,1,opt,name=config_toml,json=configToml,proto3" json:"config_toml,omitempty"`
-	NodeId        string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // when config_toml is empty, start this configured policy node
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	ConfigToml string                 `protobuf:"bytes,1,opt,name=config_toml,json=configToml,proto3" json:"config_toml,omitempty"`
+	NodeId     string                 `protobuf:"bytes,2,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"` // when config_toml is empty, start this configured policy node
+	// Optional per-launch overrides over the node TOML work_dir / [env].
+	WorkDir       string            `protobuf:"bytes,3,opt,name=work_dir,json=workDir,proto3" json:"work_dir,omitempty"`
+	Env           map[string]string `protobuf:"bytes,4,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -73,6 +76,20 @@ func (x *StartNodeRequest) GetNodeId() string {
 		return x.NodeId
 	}
 	return ""
+}
+
+func (x *StartNodeRequest) GetWorkDir() string {
+	if x != nil {
+		return x.WorkDir
+	}
+	return ""
+}
+
+func (x *StartNodeRequest) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
 }
 
 type StartNodeResponse struct {
@@ -240,10 +257,20 @@ func (x *StopNodeResponse) GetError() string {
 }
 
 type EnableNodeRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	ConfigToml    string                 `protobuf:"bytes,2,opt,name=config_toml,json=configToml,proto3" json:"config_toml,omitempty"`
-	StartNow      bool                   `protobuf:"varint,3,opt,name=start_now,json=startNow,proto3" json:"start_now,omitempty"`
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	NodeId     string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	ConfigToml string                 `protobuf:"bytes,2,opt,name=config_toml,json=configToml,proto3" json:"config_toml,omitempty"`
+	StartNow   bool                   `protobuf:"varint,3,opt,name=start_now,json=startNow,proto3" json:"start_now,omitempty"`
+	// Node restart policy. Empty/zero values keep the existing policy value
+	// (or the default for a new policy entry).
+	Restart      string `protobuf:"bytes,4,opt,name=restart,proto3" json:"restart,omitempty"`                                  // never | on_failure | always
+	MaxRestarts  int32  `protobuf:"varint,5,opt,name=max_restarts,json=maxRestarts,proto3" json:"max_restarts,omitempty"`      // consecutive failures before crash_loop
+	WindowMs     int64  `protobuf:"varint,6,opt,name=window_ms,json=windowMs,proto3" json:"window_ms,omitempty"`               // stable running window that resets failures
+	BackoffMs    int64  `protobuf:"varint,7,opt,name=backoff_ms,json=backoffMs,proto3" json:"backoff_ms,omitempty"`            // initial exponential backoff
+	MaxBackoffMs int64  `protobuf:"varint,8,opt,name=max_backoff_ms,json=maxBackoffMs,proto3" json:"max_backoff_ms,omitempty"` // backoff cap
+	// Optional persistent launch overrides over the node TOML work_dir / [env].
+	WorkDir       string            `protobuf:"bytes,9,opt,name=work_dir,json=workDir,proto3" json:"work_dir,omitempty"`
+	Env           map[string]string `protobuf:"bytes,10,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -297,6 +324,55 @@ func (x *EnableNodeRequest) GetStartNow() bool {
 		return x.StartNow
 	}
 	return false
+}
+
+func (x *EnableNodeRequest) GetRestart() string {
+	if x != nil {
+		return x.Restart
+	}
+	return ""
+}
+
+func (x *EnableNodeRequest) GetMaxRestarts() int32 {
+	if x != nil {
+		return x.MaxRestarts
+	}
+	return 0
+}
+
+func (x *EnableNodeRequest) GetWindowMs() int64 {
+	if x != nil {
+		return x.WindowMs
+	}
+	return 0
+}
+
+func (x *EnableNodeRequest) GetBackoffMs() int64 {
+	if x != nil {
+		return x.BackoffMs
+	}
+	return 0
+}
+
+func (x *EnableNodeRequest) GetMaxBackoffMs() int64 {
+	if x != nil {
+		return x.MaxBackoffMs
+	}
+	return 0
+}
+
+func (x *EnableNodeRequest) GetWorkDir() string {
+	if x != nil {
+		return x.WorkDir
+	}
+	return ""
+}
+
+func (x *EnableNodeRequest) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
 }
 
 type DisableNodeRequest struct {
@@ -456,13 +532,19 @@ func (*ListNodeStatusesRequest) Descriptor() ([]byte, []int) {
 }
 
 type NodeStatus struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	NodeId        string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
-	NodeInstance  uint64                 `protobuf:"varint,2,opt,name=node_instance,json=nodeInstance,proto3" json:"node_instance,omitempty"`
-	AutoStart     bool                   `protobuf:"varint,3,opt,name=auto_start,json=autoStart,proto3" json:"auto_start,omitempty"`
-	Running       bool                   `protobuf:"varint,4,opt,name=running,proto3" json:"running,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	NodeId              string                 `protobuf:"bytes,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
+	NodeInstance        uint64                 `protobuf:"varint,2,opt,name=node_instance,json=nodeInstance,proto3" json:"node_instance,omitempty"`
+	AutoStart           bool                   `protobuf:"varint,3,opt,name=auto_start,json=autoStart,proto3" json:"auto_start,omitempty"`
+	Running             bool                   `protobuf:"varint,4,opt,name=running,proto3" json:"running,omitempty"`
+	State               string                 `protobuf:"bytes,5,opt,name=state,proto3" json:"state,omitempty"`     // running | stopped | backoff | crash_loop | failed
+	Restart             string                 `protobuf:"bytes,6,opt,name=restart,proto3" json:"restart,omitempty"` // never | on_failure | always
+	MaxRestarts         int32                  `protobuf:"varint,7,opt,name=max_restarts,json=maxRestarts,proto3" json:"max_restarts,omitempty"`
+	ConsecutiveFailures uint32                 `protobuf:"varint,8,opt,name=consecutive_failures,json=consecutiveFailures,proto3" json:"consecutive_failures,omitempty"`
+	Restarts            uint32                 `protobuf:"varint,9,opt,name=restarts,proto3" json:"restarts,omitempty"`
+	NextRestartInMs     int64                  `protobuf:"varint,10,opt,name=next_restart_in_ms,json=nextRestartInMs,proto3" json:"next_restart_in_ms,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *NodeStatus) Reset() {
@@ -523,6 +605,48 @@ func (x *NodeStatus) GetRunning() bool {
 	return false
 }
 
+func (x *NodeStatus) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *NodeStatus) GetRestart() string {
+	if x != nil {
+		return x.Restart
+	}
+	return ""
+}
+
+func (x *NodeStatus) GetMaxRestarts() int32 {
+	if x != nil {
+		return x.MaxRestarts
+	}
+	return 0
+}
+
+func (x *NodeStatus) GetConsecutiveFailures() uint32 {
+	if x != nil {
+		return x.ConsecutiveFailures
+	}
+	return 0
+}
+
+func (x *NodeStatus) GetRestarts() uint32 {
+	if x != nil {
+		return x.Restarts
+	}
+	return 0
+}
+
+func (x *NodeStatus) GetNextRestartInMs() int64 {
+	if x != nil {
+		return x.NextRestartInMs
+	}
+	return 0
+}
+
 type ListNodeStatusesResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Nodes         []*NodeStatus          `protobuf:"bytes,1,rep,name=nodes,proto3" json:"nodes,omitempty"`
@@ -571,11 +695,16 @@ var File_nodecontrol_proto protoreflect.FileDescriptor
 
 const file_nodecontrol_proto_rawDesc = "" +
 	"\n" +
-	"\x11nodecontrol.proto\x12\x15pneumo.nodecontrol.v1\"L\n" +
+	"\x11nodecontrol.proto\x12\x15pneumo.nodecontrol.v1\"\xe3\x01\n" +
 	"\x10StartNodeRequest\x12\x1f\n" +
 	"\vconfig_toml\x18\x01 \x01(\tR\n" +
 	"configToml\x12\x17\n" +
-	"\anode_id\x18\x02 \x01(\tR\x06nodeId\"w\n" +
+	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
+	"\bwork_dir\x18\x03 \x01(\tR\aworkDir\x12B\n" +
+	"\x03env\x18\x04 \x03(\v20.pneumo.nodecontrol.v1.StartNodeRequest.EnvEntryR\x03env\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"w\n" +
 	"\x11StartNodeResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12#\n" +
@@ -585,12 +714,24 @@ const file_nodecontrol_proto_rawDesc = "" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\"8\n" +
 	"\x10StopNodeResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"j\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"\xa1\x03\n" +
 	"\x11EnableNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vconfig_toml\x18\x02 \x01(\tR\n" +
 	"configToml\x12\x1b\n" +
-	"\tstart_now\x18\x03 \x01(\bR\bstartNow\"H\n" +
+	"\tstart_now\x18\x03 \x01(\bR\bstartNow\x12\x18\n" +
+	"\arestart\x18\x04 \x01(\tR\arestart\x12!\n" +
+	"\fmax_restarts\x18\x05 \x01(\x05R\vmaxRestarts\x12\x1b\n" +
+	"\twindow_ms\x18\x06 \x01(\x03R\bwindowMs\x12\x1d\n" +
+	"\n" +
+	"backoff_ms\x18\a \x01(\x03R\tbackoffMs\x12$\n" +
+	"\x0emax_backoff_ms\x18\b \x01(\x03R\fmaxBackoffMs\x12\x19\n" +
+	"\bwork_dir\x18\t \x01(\tR\aworkDir\x12C\n" +
+	"\x03env\x18\n" +
+	" \x03(\v21.pneumo.nodecontrol.v1.EnableNodeRequest.EnvEntryR\x03env\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"H\n" +
 	"\x12DisableNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x19\n" +
 	"\bstop_now\x18\x02 \x01(\bR\astopNow\"i\n" +
@@ -599,14 +740,21 @@ const file_nodecontrol_proto_rawDesc = "" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x18\n" +
 	"\aenabled\x18\x03 \x01(\bR\aenabled\x12\x14\n" +
 	"\x05error\x18\x04 \x01(\tR\x05error\"\x19\n" +
-	"\x17ListNodeStatusesRequest\"\x83\x01\n" +
+	"\x17ListNodeStatusesRequest\"\xd2\x02\n" +
 	"\n" +
 	"NodeStatus\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12#\n" +
 	"\rnode_instance\x18\x02 \x01(\x04R\fnodeInstance\x12\x1d\n" +
 	"\n" +
 	"auto_start\x18\x03 \x01(\bR\tautoStart\x12\x18\n" +
-	"\arunning\x18\x04 \x01(\bR\arunning\"S\n" +
+	"\arunning\x18\x04 \x01(\bR\arunning\x12\x14\n" +
+	"\x05state\x18\x05 \x01(\tR\x05state\x12\x18\n" +
+	"\arestart\x18\x06 \x01(\tR\arestart\x12!\n" +
+	"\fmax_restarts\x18\a \x01(\x05R\vmaxRestarts\x121\n" +
+	"\x14consecutive_failures\x18\b \x01(\rR\x13consecutiveFailures\x12\x1a\n" +
+	"\brestarts\x18\t \x01(\rR\brestarts\x12+\n" +
+	"\x12next_restart_in_ms\x18\n" +
+	" \x01(\x03R\x0fnextRestartInMs\"S\n" +
 	"\x18ListNodeStatusesResponse\x127\n" +
 	"\x05nodes\x18\x01 \x03(\v2!.pneumo.nodecontrol.v1.NodeStatusR\x05nodesB)Z'pneumo/pkg/pb/nodecontrol;nodecontrolpbb\x06proto3"
 
@@ -622,7 +770,7 @@ func file_nodecontrol_proto_rawDescGZIP() []byte {
 	return file_nodecontrol_proto_rawDescData
 }
 
-var file_nodecontrol_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_nodecontrol_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_nodecontrol_proto_goTypes = []any{
 	(*StartNodeRequest)(nil),         // 0: pneumo.nodecontrol.v1.StartNodeRequest
 	(*StartNodeResponse)(nil),        // 1: pneumo.nodecontrol.v1.StartNodeResponse
@@ -634,14 +782,18 @@ var file_nodecontrol_proto_goTypes = []any{
 	(*ListNodeStatusesRequest)(nil),  // 7: pneumo.nodecontrol.v1.ListNodeStatusesRequest
 	(*NodeStatus)(nil),               // 8: pneumo.nodecontrol.v1.NodeStatus
 	(*ListNodeStatusesResponse)(nil), // 9: pneumo.nodecontrol.v1.ListNodeStatusesResponse
+	nil,                              // 10: pneumo.nodecontrol.v1.StartNodeRequest.EnvEntry
+	nil,                              // 11: pneumo.nodecontrol.v1.EnableNodeRequest.EnvEntry
 }
 var file_nodecontrol_proto_depIdxs = []int32{
-	8, // 0: pneumo.nodecontrol.v1.ListNodeStatusesResponse.nodes:type_name -> pneumo.nodecontrol.v1.NodeStatus
-	1, // [1:1] is the sub-list for method output_type
-	1, // [1:1] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	10, // 0: pneumo.nodecontrol.v1.StartNodeRequest.env:type_name -> pneumo.nodecontrol.v1.StartNodeRequest.EnvEntry
+	11, // 1: pneumo.nodecontrol.v1.EnableNodeRequest.env:type_name -> pneumo.nodecontrol.v1.EnableNodeRequest.EnvEntry
+	8,  // 2: pneumo.nodecontrol.v1.ListNodeStatusesResponse.nodes:type_name -> pneumo.nodecontrol.v1.NodeStatus
+	3,  // [3:3] is the sub-list for method output_type
+	3,  // [3:3] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_nodecontrol_proto_init() }
@@ -655,7 +807,7 @@ func file_nodecontrol_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nodecontrol_proto_rawDesc), len(file_nodecontrol_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

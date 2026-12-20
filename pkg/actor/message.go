@@ -161,6 +161,12 @@ type BuildContext struct {
 	Index     int
 	Params    any
 	Deps      map[string][]Target
+
+	// WorkDir is the absolute node working directory. Env is the node's
+	// effective environment snapshot (Tower process environment merged with
+	// node-specific overrides). Both are node-scoped; nodes share one process.
+	WorkDir string
+	Env     map[string]string
 }
 
 // Definition is the lifecycle surface a factory provides to the Tower.

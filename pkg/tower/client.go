@@ -267,10 +267,26 @@ func adminAsk(ctx context.Context, redisURL, identity string, req proto.Message)
 	return AskController(ctx, rt, req)
 }
 
+// NodeLaunchOptions are optional ad-hoc overrides applied over the node TOML.
+type NodeLaunchOptions struct {
+	WorkDir string
+	Env     map[string]string
+}
+
 // StartNodeAdHoc sends a StartNodeRequest to the realm Tower controller. The
 // Tower parses the node TOML, allocates node_instance_id, and starts the node.
 func StartNodeAdHoc(ctx context.Context, cfg *Config, configTOML string) (*nodecontrolpb.StartNodeResponse, error) {
-	msg, err := adminAsk(ctx, cfg.RedisURL, cfg.RedisIdentity, &nodecontrolpb.StartNodeRequest{ConfigToml: configTOML})
+	return StartNodeAdHocWithOptions(ctx, cfg, configTOML, NodeLaunchOptions{})
+}
+
+// StartNodeAdHocWithOptions is StartNodeAdHoc with per-launch workdir/env
+// overrides.
+func StartNodeAdHocWithOptions(ctx context.Context, cfg *Config, configTOML string, opts NodeLaunchOptions) (*nodecontrolpb.StartNodeResponse, error) {
+	msg, err := adminAsk(ctx, cfg.RedisURL, cfg.RedisIdentity, &nodecontrolpb.StartNodeRequest{
+		ConfigToml: configTOML,
+		WorkDir:    opts.WorkDir,
+		Env:        opts.Env,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -306,13 +322,41 @@ func StartNode(ctx context.Context, redisURL, identity, nodeID string) (*nodecon
 	return resp, nil
 }
 
-// EnableNode persists the enabled/auto-start policy for a node. When
-// configTOML is non-empty it also stores the node definition; startNow starts
-// the node immediately if it is not already running.
+// NodePolicy carries optional persistent policy overrides for node enable.
+// Zero fields keep the existing value (or the default for a new entry).
+type NodePolicy struct {
+	Restart     string
+	MaxRestarts int32
+	Window      time.Duration
+	Backoff     time.Duration
+	MaxBackoff  time.Duration
+	WorkDir     string
+	Env         map[string]string
+}
+
+// EnableNode persists the enabled/auto-start policy for a node using default
+// restart policy values. When configTOML is non-empty it also stores the node
+// definition; startNow starts the node immediately if it is not already
+// running.
 func EnableNode(ctx context.Context, redisURL, identity, nodeID, configTOML string, startNow bool) (*nodecontrolpb.PolicyResponse, error) {
-	msg, err := adminAsk(ctx, redisURL, identity, &nodecontrolpb.EnableNodeRequest{
-		NodeId: nodeID, ConfigToml: configTOML, StartNow: startNow,
-	})
+	return EnableNodePolicy(ctx, redisURL, identity, nodeID, configTOML, NodePolicy{}, startNow)
+}
+
+// EnableNodePolicy is EnableNode with explicit restart policy configuration.
+func EnableNodePolicy(ctx context.Context, redisURL, identity, nodeID, configTOML string, policy NodePolicy, startNow bool) (*nodecontrolpb.PolicyResponse, error) {
+	req := &nodecontrolpb.EnableNodeRequest{
+		NodeId:       nodeID,
+		ConfigToml:   configTOML,
+		StartNow:     startNow,
+		Restart:      policy.Restart,
+		MaxRestarts:  policy.MaxRestarts,
+		WindowMs:     policy.Window.Milliseconds(),
+		BackoffMs:    policy.Backoff.Milliseconds(),
+		MaxBackoffMs: policy.MaxBackoff.Milliseconds(),
+		WorkDir:      policy.WorkDir,
+		Env:          policy.Env,
+	}
+	msg, err := adminAsk(ctx, redisURL, identity, req)
 	if err != nil {
 		return nil, err
 	}

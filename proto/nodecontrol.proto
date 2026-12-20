@@ -9,6 +9,9 @@ option go_package = "pneumo/pkg/pb/nodecontrol;nodecontrolpb";
 message StartNodeRequest {
   string config_toml = 1;
   string node_id = 2; // when config_toml is empty, start this configured policy node
+  // Optional per-launch overrides over the node TOML work_dir / [env].
+  string work_dir = 3;
+  map<string, string> env = 4;
 }
 
 message StartNodeResponse {
@@ -31,6 +34,16 @@ message EnableNodeRequest {
   string node_id = 1;
   string config_toml = 2;
   bool start_now = 3;
+  // Node restart policy. Empty/zero values keep the existing policy value
+  // (or the default for a new policy entry).
+  string restart = 4;          // never | on_failure | always
+  int32 max_restarts = 5;      // consecutive failures before crash_loop
+  int64 window_ms = 6;         // stable running window that resets failures
+  int64 backoff_ms = 7;        // initial exponential backoff
+  int64 max_backoff_ms = 8;    // backoff cap
+  // Optional persistent launch overrides over the node TOML work_dir / [env].
+  string work_dir = 9;
+  map<string, string> env = 10;
 }
 
 message DisableNodeRequest {
@@ -52,6 +65,12 @@ message NodeStatus {
   uint64 node_instance = 2;
   bool auto_start = 3;
   bool running = 4;
+  string state = 5;            // running | stopped | backoff | crash_loop | failed
+  string restart = 6;          // never | on_failure | always
+  int32 max_restarts = 7;
+  uint32 consecutive_failures = 8;
+  uint32 restarts = 9;
+  int64 next_restart_in_ms = 10;
 }
 
 message ListNodeStatusesResponse {

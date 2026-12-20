@@ -150,27 +150,56 @@ A realm Tower runs as a daemon (`pneumo tower -c host.toml`). It is the only com
 - enforces that the node config belongs to the Tower realm and overrides its Redis connection/identity with the host realm endpoint;
 - starts/stops in-process node runtimes (transport, runtime, registry, local Tower control actor, application roots, metrics);
 - runs the reserved realm system actors at `(realm, 0, SystemDirectoryActorID=3)` and `(realm, 0, SystemTowerControllerActorID=4)`;
-- owns the persistent boot policy (`[[node]] config=... auto_start=...`);
-- accepts ad-hoc `StartNodeRequest`/`StopNodeRequest`/`ListNodeStatusesRequest` messages at the reserved controller mailbox.
+- owns the persistent boot policy (`[[node]] config=... auto_start=...`) including restart policy and exponential backoff;
+- supervises node units: when an application root terminates unexpectedly the unit is torn down and restarted with a new `node_instance_id` according to policy;
+- accepts `StartNodeRequest`, `StopNodeRequest`, `EnableNodeRequest`, `DisableNodeRequest` and `ListNodeStatusesRequest` messages at the reserved controller mailbox.
 
 ### Node commands (systemd-like)
 
 ```bash
 ./bin/pneumo node enable  -c node-b.toml --now   # define/enable persistent auto-start and start now
 ./bin/pneumo node enable  --node node-b          # enable an already stored node definition
+./bin/pneumo node enable  --node node-b --restart on_failure --max-restarts 5 \
+  --window 60s --backoff 1s --max-backoff 60s    # configure restart policy
+./bin/pneumo node enable  --node node-b --workdir /srv/node-b --env MODE=prod --env DEBUG=0
 ./bin/pneumo node disable --node node-b --now    # disable persistent auto-start and stop now
 ./bin/pneumo node start   --node node-b          # start a configured node without changing policy
 ./bin/pneumo node stop    --node node-b          # stop a running node without changing policy
-./bin/pneumo node status                         # list running state + enabled policy for all known nodes
+./bin/pneumo node status                         # state, policy, failures, next backoff and instance
 ```
 
-`node` commands accept `--redis` and `--redis-identity` (default `redis://127.0.0.1:6379` derived identity). `enable`/`disable` write a `<host.toml>.policy.json` sidecar (override with `policy_file = "..."`), atomically, so enabled state and dynamically added node definitions survive Tower restarts. Static `[[node]]` entries in the host TOML remain the authoritative unit definition; the sidecar persists enable/disable overrides.
+`node status` shows `running`, `backoff` (with `NEXT`), `crash_loop`, `failed` or `stopped`, plus restart policy, consecutive failures and completed automatic restarts.
+
+### Node restart policy and backoff
+
+```toml
+[[node]]
+config = "pneumo.node-b.toml"
+auto_start = true
+restart = "on_failure"    # never | on_failure | always (default on_failure)
+max_restarts = 5          # max consecutive automatic restarts before crash_loop
+window = "60s"            # stable running time that resets the failure counter
+backoff = "1s"            # first retry delay
+max_backoff = "60s"       # exponential backoff cap
+```
+
+- A node unit fails when any application root supervisor terminates (for example after its actor restart intensity is exhausted) or its automatic boot attempt fails.
+- Retries use exponential backoff: `backoff * 2^(failures-1)`, capped at `max_backoff`.
+- Once failures exceed `max_restarts`, the node enters `crash_loop` and stops retrying until a manual `node start` (which resets the failure counter) or policy change.
+- After the node runs without failure for `window`, the consecutive failure counter resets.
+- Every relaunch allocates a fresh `node_instance_id`; the old incarnation is torn down and its node alias removed before retry.
+- Explicit `node stop` or `node disable --now` cancels a pending backoff restart; `disable` alone only changes boot enablement. Ad-hoc `pneumo up` nodes have no stored policy and therefore do not restart automatically.
+
+`node` commands accept `--redis` and `--redis-identity` (default `redis://127.0.0.1:6379` derived identity). `enable`/`disable` write a `<host.toml>.policy.json` sidecar (override with `policy_file = "..."`), atomically, so enabled state, restart policy and dynamically added node definitions survive Tower restarts. Static `[[node]]` entries in the host TOML remain the authoritative unit definition; the sidecar persists enable/disable and restart-policy overrides.
 
 Ad-hoc CLI:
 
 ```bash
 ./bin/pneumo up -c node.toml          # asks the realm Tower to start ephemerally; waits for Ctrl-C, then asks it to stop
+./bin/pneumo up -c node.toml --workdir /srv/node --env MODE=ad-hoc --env TRACE=1
 ```
+
+`--workdir` and repeatable `--env KEY=VALUE` are per-launch overrides over the node TOML for ad-hoc requests; on `node enable` they are persisted as policy overrides across restarts. Request/policy overrides win over node TOML values; env maps are merged key by key over the inherited daemon environment.
 
 `pneumo up` no longer starts a runtime by itself. If the realm Tower is not running, it fails. Directory/registry state and all node names are written only after the Tower authorizes and starts the node. Ad-hoc `up` does not alter persistent policy.
 
@@ -290,6 +319,10 @@ node_id = "host-a"               # operator-facing alias, not part of ActorRef
 metrics_addr = "127.0.0.1:9101"
 drain_timeout = "5s"
 boot_timeout = "20s"
+# work_dir = "/srv/pneumo/node-a"   # must exist; relative paths resolve against the Tower cwd
+# [env]                             # node-specific environment overrides
+# MODE = "prod"
+# TRACE = "1"
 
 [[supervisor]]
 id = "pipeline"
@@ -327,6 +360,8 @@ node = "host-a"
 - Across machines/realms, add `[[peers]]` with `node_id` and the peer's reachable `redis_url`; each file declares local actors and remote declarations used as dependency aliases. `node` values refer to the `node_id` alias of the owning runtime.
 - Route hints on cross-realm envelopes carry only foreign realm URLs; the receiver recomputes the hash, rejects mismatches, and interns valid routes into its append-only table.
 - `[actor.params]` is passed to the actor factory without interpretation.
+- `work_dir` and `[env]` configure node-scoped context exposed to actor factories as `actor.BuildContext.WorkDir` (absolute, validated directory) and `actor.BuildContext.Env` (effective map with the Tower process environment plus node overrides). Nodes share one Tower process, so these values do not call `os.Chdir` or mutate process-wide env; they are the node's context for path resolution and configuration.
+- Ad-hoc requests and persistent policy can override `work_dir`/`env` (`pneumo up --workdir --env`, `pneumo node enable --workdir --env`, or host `[[node]]` `work_dir`/`env` fields).
 - The actor name `__tower` is reserved for the Tower system actor.
 
 ### Tower host config
@@ -339,6 +374,13 @@ discovery_seeds = ["redis://127.0.0.1:6379"]
 [[node]]
 config = "pneumo.node-b.toml"   # path relative to this host TOML
 auto_start = true               # false = only ad-hoc start requests
+restart = "on_failure"          # never | on_failure | always
+max_restarts = 5
+window = "60s"
+backoff = "1s"
+max_backoff = "60s"
+work_dir = "/srv/pneumo/node-b" # optional override over node TOML
+env = { MODE = "prod", DEBUG = "0" }  # optional env overrides over node TOML (inline table)
 ```
 
 The host endpoint (`redis_url`/`redis_identity`) always wins: a node config cannot point its runtime at another Redis or choose another advertised realm identity.
@@ -350,8 +392,8 @@ make test
 # equivalent to: go test -race ./...
 ```
 
-Coverage includes: unbounded FIFO mailbox, numeric ActorRef, multiple names per actor, Monitor/DOWN, Ask timeout, panic isolation, supervisor strategies and escalation, multiple independent root applications, Redis Pub/Sub delivery, realm identity/hash canonicalization, per-pair publish queues, node alias directory, cross-realm routing and route hints, remote registry lookup, full-state DirectoryActor discovery, Tower-authoritative policy/ad-hoc node launch and stop, persistent enable/disable policy across Tower restarts, actor-initiated management via Ask, duplicate-launch rejection, Tower control messages, and the distributed PoC using two independent miniredis realms.
+Coverage includes: unbounded FIFO mailbox, numeric ActorRef, multiple names per actor, Monitor/DOWN, Ask timeout, panic isolation, supervisor strategies and escalation, multiple independent root applications, Redis Pub/Sub delivery, realm identity/hash canonicalization, per-pair publish queues, node alias directory, cross-realm routing and route hints, remote registry lookup, full-state DirectoryActor discovery, Tower-authoritative policy/ad-hoc node launch and stop, node failure detection and restart, exponential backoff and stability-window reset, crash_loop limit, stop canceling pending restarts, persistent enable/disable and workdir/env policy across Tower restarts, ad-hoc workdir/env overrides, actor-initiated management via Ask, duplicate-launch rejection, Tower control messages, and the distributed PoC using two independent miniredis realms.
 
 ## Out of scope for v0
 
-Automatic restart of whole nodes by the Tower host, per-actor access control for management, distributed/replicated registry, runtime backpressure, delivery guarantees, persistence/replay, cross-node supervision/shutdown, hot code upgrade, HTTP/ASGI, and external brokers other than Redis.
+Per-actor access control for management, distributed/replicated registry, runtime backpressure, delivery guarantees, persistence/replay, cross-node supervision/shutdown, hot code upgrade, HTTP/ASGI, and external brokers other than Redis.
