@@ -2,6 +2,7 @@ package tower
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -26,7 +27,7 @@ func TestTowerDaemonAuthorizesAdHocNodeLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	host := &HostConfig{RedisURL: redisURL, RedisIdentity: identity}
-	daemon, err := NewDaemon(host, map[string]actor.Factory{}, quietLogger())
+	daemon, err := NewDaemon(host, quietLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,11 +41,7 @@ func TestTowerDaemonAuthorizesAdHocNodeLaunch(t *testing.T) {
 		t.Fatal("daemon did not become ready")
 	}
 
-	nodeTOML := fmt.Sprintf(`node_id = "n1"
-redis_url = %q
-metrics_addr = "127.0.0.1:0"
-boot_timeout = "5s"
-`, redisURL)
+	nodeTOML := nodeProcessPrefix(redisURL, "n1", "", nil)
 
 	callCtx, callCancel := context.WithTimeout(context.Background(), 8*time.Second)
 	resp, err := StartNodeAdHoc(callCtx, &Config{RedisURL: redisURL, RedisIdentity: identity}, nodeTOML)
@@ -107,12 +104,7 @@ boot_timeout = "5s"
 
 func startDaemonForTest(t *testing.T, host *HostConfig) (func(), <-chan error) {
 	t.Helper()
-	return startDaemonWithFactories(t, host, map[string]actor.Factory{})
-}
-
-func startDaemonWithFactories(t *testing.T, host *HostConfig, factories map[string]actor.Factory) (func(), <-chan error) {
-	t.Helper()
-	daemon, err := NewDaemon(host, factories, quietLogger())
+	daemon, err := NewDaemon(host, quietLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,6 +129,30 @@ func startDaemonWithFactories(t *testing.T, host *HostConfig, factories map[stri
 		}
 	}
 	return stop, done
+}
+
+func nodeProcessPrefix(redisURL, alias, workDir string, env map[string]string) string {
+	merged := make(map[string]string, len(env)+1)
+	for k, v := range env {
+		merged[k] = v
+	}
+	merged["GO_WANT_NODE_HELPER"] = "1"
+	var b strings.Builder
+	fmt.Fprintf(&b, "node_id = %q\nexecutable = %q\nargs = [\"-test.run=TestNodeHelperProcess\"]\n", alias, os.Args[0])
+	fmt.Fprintf(&b, "redis_url = %q\nmetrics_addr = \"127.0.0.1:0\"\ndrain_timeout = \"2s\"\nboot_timeout = \"5s\"\n", redisURL)
+	if workDir != "" {
+		fmt.Fprintf(&b, "work_dir = %q\n", workDir)
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	b.WriteString("\n[env]\n")
+	for _, k := range keys {
+		fmt.Fprintf(&b, "%s = %q\n", k, merged[k])
+	}
+	return b.String()
 }
 
 func controllerStatus(t *testing.T, redisURL, identity, alias string) *nodecontrolpb.NodeStatus {
@@ -167,11 +183,7 @@ func TestTowerDaemonPersistentEnableDisablePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := host.RedisIdentity
-	nodeTOML := fmt.Sprintf(`node_id = "n1"
-redis_url = %q
-metrics_addr = "127.0.0.1:0"
-boot_timeout = "5s"
-`, redisURL)
+	nodeTOML := nodeProcessPrefix(redisURL, "n1", "", nil)
 
 	stop, _ := startDaemonForTest(t, host)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -322,11 +334,7 @@ func TestActorCanManageNodesThroughTowerController(t *testing.T) {
 	defer cleanupLoop()
 
 	mgmtTarget := appRt.Target(appRt.LocalRef(mgmtID))
-	nodeTOML := fmt.Sprintf(`node_id = "managed-by-actor"
-redis_url = %q
-metrics_addr = "127.0.0.1:0"
-boot_timeout = "5s"
-`, redisURL)
+	nodeTOML := nodeProcessPrefix(redisURL, "managed-by-actor", "", nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	msg, err := actor.Ask(ctx, mgmtTarget, &nodecontrolpb.EnableNodeRequest{ConfigToml: nodeTOML, StartNow: true})
@@ -389,24 +397,8 @@ func TestNodeBackoffDelayExponentialAndCap(t *testing.T) {
 	}
 }
 
-func crasherFactories() map[string]actor.Factory {
-	return map[string]actor.Factory{
-		"crasher": func(actor.BuildContext) (actor.Definition, error) {
-			return actor.Definition{
-				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) (proto.Message, error) {
-					panic("boom")
-				}),
-			}, nil
-		},
-	}
-}
-
 func crasherNodeTOML(redisURL, alias string) string {
-	return fmt.Sprintf(`node_id = %q
-redis_url = %q
-metrics_addr = "127.0.0.1:0"
-boot_timeout = "5s"
-
+	return nodeProcessPrefix(redisURL, alias, "", nil) + `
 [[supervisor]]
 id = "root"
 strategy = "one_for_one"
@@ -417,7 +409,7 @@ window = "30s"
 id = "crasher"
 type = "crasher"
 supervisor = "root"
-`, alias, redisURL)
+`
 }
 
 func newClientRuntime(t *testing.T, redisURL, identity string) *actor.Runtime {
@@ -475,7 +467,7 @@ func startCrasherDaemon(t *testing.T) (redisURL, identity string, stop func()) {
 		t.Fatal(err)
 	}
 	host := &HostConfig{RedisURL: redisURL, RedisIdentity: identity}
-	daemon, err := NewDaemon(host, crasherFactories(), quietLogger())
+	daemon, err := NewDaemon(host, quietLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -560,6 +552,10 @@ func TestNodeRestartBackoffAndCrashLoop(t *testing.T) {
 	status = controllerStatus(t, redisURL, identity, "crashy")
 	if status == nil || status.GetRunning() || status.GetState() != nodeStateCrashLoop || status.GetNextRestartInMs() != 0 {
 		t.Fatalf("crash_loop status changed = %v", status)
+	}
+	nodes, err := ListNodes(context.Background(), redisURL)
+	if err != nil || nodes["crashy"] != 0 {
+		t.Fatalf("crashed node alias still in Redis directory: %v, %v", nodes, err)
 	}
 
 	// Manual start resets the consecutive failure counter and leaves crash_loop.
@@ -672,10 +668,28 @@ func TestNodeRestartNeverAndStopCancelsPendingRestart(t *testing.T) {
 	}
 }
 
-func probeFactories(built chan<- actor.BuildContext) map[string]actor.Factory {
-	return map[string]actor.Factory{
+func TestNodeHelperProcess(_ *testing.T) {
+	if os.Getenv("GO_WANT_NODE_HELPER") != "1" {
+		return
+	}
+	factories := map[string]actor.Factory{
+		"crasher": func(actor.BuildContext) (actor.Definition, error) {
+			return actor.Definition{
+				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) (proto.Message, error) {
+					panic("boom")
+				}),
+			}, nil
+		},
 		"envprobe": func(bc actor.BuildContext) (actor.Definition, error) {
-			built <- bc
+			if file := bc.Env["PNEUMO_PROBE_FILE"]; file != "" {
+				data, err := json.Marshal(map[string]any{"work_dir": bc.WorkDir, "env": bc.Env})
+				if err != nil {
+					return actor.Definition{}, err
+				}
+				if err := os.WriteFile(file, data, 0o600); err != nil {
+					return actor.Definition{}, err
+				}
+			}
 			return actor.Definition{
 				Handler: actor.HandlerFunc(func(context.Context, *actor.Message) (proto.Message, error) {
 					return nil, nil
@@ -683,26 +697,14 @@ func probeFactories(built chan<- actor.BuildContext) map[string]actor.Factory {
 			}, nil
 		},
 	}
+	if err := RunNode(context.Background(), NodeOptions{Factories: factories, Logger: quietLogger()}); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
 }
 
 func probeNodeTOML(redisURL, alias, workDir string, env map[string]string) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "node_id = %q\nredis_url = %q\nmetrics_addr = \"127.0.0.1:0\"\nboot_timeout = \"5s\"\n", alias, redisURL)
-	if workDir != "" {
-		fmt.Fprintf(&b, "work_dir = %q\n", workDir)
-	}
-	if len(env) > 0 {
-		b.WriteString("\n[env]\n")
-		keys := make([]string, 0, len(env))
-		for k := range env {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			fmt.Fprintf(&b, "%s = %q\n", k, env[k])
-		}
-	}
-	b.WriteString(`
+	return nodeProcessPrefix(redisURL, alias, workDir, env) + `
 [[supervisor]]
 id = "root"
 strategy = "one_for_one"
@@ -713,19 +715,25 @@ window = "30s"
 id = "probe"
 type = "envprobe"
 supervisor = "root"
-`)
-	return b.String()
+`
 }
 
-func waitBuildContext(t *testing.T, built <-chan actor.BuildContext) actor.BuildContext {
+type probeResult struct {
+	WorkDir string            `json:"work_dir"`
+	Env     map[string]string `json:"env"`
+}
+
+func waitProbeResult(t *testing.T, path string) probeResult {
 	t.Helper()
-	select {
-	case bc := <-built:
-		return bc
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for actor BuildContext")
-		return actor.BuildContext{}
-	}
+	var res probeResult
+	waitFor(t, "probe result "+path, func() bool {
+		raw, err := os.ReadFile(path)
+		if err != nil || len(raw) == 0 {
+			return false
+		}
+		return json.Unmarshal(raw, &res) == nil
+	})
+	return res
 }
 
 func TestNodeWorkDirAndEnvFromConfigAndAdHocOverrides(t *testing.T) {
@@ -735,15 +743,16 @@ func TestNodeWorkDirAndEnvFromConfigAndAdHocOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	built := make(chan actor.BuildContext, 4)
-	stop, _ := startDaemonWithFactories(t, &HostConfig{RedisURL: redisURL, RedisIdentity: identity}, probeFactories(built))
+	stop, _ := startDaemonForTest(t, &HostConfig{RedisURL: redisURL, RedisIdentity: identity})
 	defer stop()
 
 	t.Setenv("PNEUMO_TEST_INHERITED", "from-process")
 	dirConfig, dirOverride := t.TempDir(), t.TempDir()
+	result1 := filepath.Join(t.TempDir(), "probe1.json")
 	nodeTOML := probeNodeTOML(redisURL, "probey", dirConfig, map[string]string{
-		"FROM_CONFIG": "yes",
-		"SHARED":      "config",
+		"FROM_CONFIG":       "yes",
+		"SHARED":            "config",
+		"PNEUMO_PROBE_FILE": result1,
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	resp, err := StartNodeAdHocWithOptions(ctx, &Config{RedisURL: redisURL, RedisIdentity: identity}, nodeTOML, NodeLaunchOptions{
@@ -757,9 +766,9 @@ func TestNodeWorkDirAndEnvFromConfigAndAdHocOverrides(t *testing.T) {
 	if err != nil || !resp.GetOk() {
 		t.Fatalf("StartNodeAdHocWithOptions = %v, %v", resp, err)
 	}
-	bc := waitBuildContext(t, built)
-	if bc.WorkDir != dirOverride {
-		t.Fatalf("BuildContext.WorkDir = %q, want %q", bc.WorkDir, dirOverride)
+	res := waitProbeResult(t, result1)
+	if res.WorkDir != dirOverride {
+		t.Fatalf("BuildContext.WorkDir = %q, want %q", res.WorkDir, dirOverride)
 	}
 	wantEnv := map[string]string{
 		"FROM_CONFIG":           "yes",
@@ -768,25 +777,30 @@ func TestNodeWorkDirAndEnvFromConfigAndAdHocOverrides(t *testing.T) {
 		"PNEUMO_TEST_INHERITED": "from-process",
 	}
 	for key, want := range wantEnv {
-		if got := bc.Env[key]; got != want {
+		if got := res.Env[key]; got != want {
 			t.Fatalf("BuildContext.Env[%q] = %q, want %q", key, got, want)
 		}
 	}
 
 	// Without overrides the node TOML work_dir and [env] are used.
+	result2 := filepath.Join(t.TempDir(), "probe2.json")
+	configOnly := probeNodeTOML(redisURL, "probey2", dirConfig, map[string]string{
+		"FROM_CONFIG":       "yes",
+		"SHARED":            "config",
+		"PNEUMO_PROBE_FILE": result2,
+	})
 	ctx, cancel = context.WithTimeout(context.Background(), 8*time.Second)
-	resp, err = StartNodeAdHocWithOptions(ctx, &Config{RedisURL: redisURL, RedisIdentity: identity},
-		strings.Replace(nodeTOML, `node_id = "probey"`, `node_id = "probey2"`, 1), NodeLaunchOptions{})
+	resp, err = StartNodeAdHocWithOptions(ctx, &Config{RedisURL: redisURL, RedisIdentity: identity}, configOnly, NodeLaunchOptions{})
 	cancel()
 	if err != nil || !resp.GetOk() {
 		t.Fatalf("StartNodeAdHocWithOptions config-only = %v, %v", resp, err)
 	}
-	bc = waitBuildContext(t, built)
-	if bc.WorkDir != dirConfig {
-		t.Fatalf("BuildContext.WorkDir = %q, want %q", bc.WorkDir, dirConfig)
+	res = waitProbeResult(t, result2)
+	if res.WorkDir != dirConfig {
+		t.Fatalf("BuildContext.WorkDir = %q, want %q", res.WorkDir, dirConfig)
 	}
-	if bc.Env["FROM_CONFIG"] != "yes" || bc.Env["SHARED"] != "config" {
-		t.Fatalf("BuildContext.Env config-only = %v", bc.Env)
+	if res.Env["FROM_CONFIG"] != "yes" || res.Env["SHARED"] != "config" {
+		t.Fatalf("BuildContext.Env config-only = %v", res.Env)
 	}
 }
 
@@ -802,10 +816,12 @@ func TestNodeWorkDirAndEnvPolicyPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	nodeTOML := probeNodeTOML(redisURL, "persisted", "", nil)
+	resultPath := filepath.Join(t.TempDir(), "persisted.json")
+	nodeTOML := probeNodeTOML(redisURL, "persisted", "", map[string]string{
+		"PNEUMO_PROBE_FILE": resultPath,
+	})
 
-	built := make(chan actor.BuildContext, 4)
-	stop, _ := startDaemonWithFactories(t, host, probeFactories(built))
+	stop, _ := startDaemonForTest(t, host)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	enabled, err := EnableNodePolicy(ctx, redisURL, host.RedisIdentity, "", nodeTOML, NodePolicy{
 		WorkDir: dir,
@@ -815,22 +831,22 @@ func TestNodeWorkDirAndEnvPolicyPersistence(t *testing.T) {
 	if err != nil || !enabled.GetOk() {
 		t.Fatalf("EnableNodePolicy = %v, %v", enabled, err)
 	}
-	bc := waitBuildContext(t, built)
-	if bc.WorkDir != dir || bc.Env["PERSISTED_ENV"] != "one" || bc.Env["SECOND_ENV"] != "two" {
-		t.Fatalf("first BuildContext = workdir %q env %v", bc.WorkDir, bc.Env)
+	res := waitProbeResult(t, resultPath)
+	if res.WorkDir != dir || res.Env["PERSISTED_ENV"] != "one" || res.Env["SECOND_ENV"] != "two" {
+		t.Fatalf("first probe = workdir %q env %v", res.WorkDir, res.Env)
 	}
 
 	stop()
+	_ = os.Remove(resultPath)
 	host2, err := LoadHostConfig(hostPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	built2 := make(chan actor.BuildContext, 4)
-	stop2, _ := startDaemonWithFactories(t, host2, probeFactories(built2))
+	stop2, _ := startDaemonForTest(t, host2)
 	defer stop2()
-	bc2 := waitBuildContext(t, built2)
-	if bc2.WorkDir != dir || bc2.Env["PERSISTED_ENV"] != "one" || bc2.Env["SECOND_ENV"] != "two" {
-		t.Fatalf("persisted BuildContext = workdir %q env %v", bc2.WorkDir, bc2.Env)
+	res = waitProbeResult(t, resultPath)
+	if res.WorkDir != dir || res.Env["PERSISTED_ENV"] != "one" || res.Env["SECOND_ENV"] != "two" {
+		t.Fatalf("persisted probe = workdir %q env %v", res.WorkDir, res.Env)
 	}
 }
 
@@ -843,5 +859,41 @@ work_dir = %q
 `, missing))
 	if err == nil {
 		t.Fatal("ParseConfig accepted a nonexistent work_dir")
+	}
+}
+
+func TestNodeUserRequiresRootWhenTowerUnprivileged(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root; privilege-drop path requires a non-root test process to test rejection")
+	}
+	mr := miniredis.RunT(t)
+	redisURL := "redis://" + mr.Addr()
+	identity, err := transport.DefaultRedisIdentity(redisURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, _ := startDaemonForTest(t, &HostConfig{RedisURL: redisURL, RedisIdentity: identity})
+	defer stop()
+
+	nodeTOML := fmt.Sprintf(`node_id = "nopriv"
+executable = %q
+args = ["-test.run=TestNodeHelperProcess"]
+redis_url = %q
+metrics_addr = "127.0.0.1:0"
+boot_timeout = "5s"
+user = "0"
+group = "0"
+
+[env]
+GO_WANT_NODE_HELPER = "1"
+`, os.Args[0], redisURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	resp, err := StartNodeAdHocWithOptions(ctx, &Config{RedisURL: redisURL, RedisIdentity: identity}, nodeTOML, NodeLaunchOptions{})
+	cancel()
+	if err != nil {
+		t.Fatalf("StartNodeAdHocWithOptions transport error: %v", err)
+	}
+	if resp.GetOk() || !strings.Contains(resp.GetError(), "root is required") {
+		t.Fatalf("start response = %v, want root-required rejection", resp)
 	}
 }

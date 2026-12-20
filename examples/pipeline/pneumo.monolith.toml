@@ -1,4 +1,5 @@
 node_id = "monolith"
+executable = "./bin/pipeline-node"
 metrics_addr = "127.0.0.1:9101"
 drain_timeout = "5s"
 boot_timeout = "10s"

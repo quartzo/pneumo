@@ -12,6 +12,8 @@ message StartNodeRequest {
   // Optional per-launch overrides over the node TOML work_dir / [env].
   string work_dir = 3;
   map<string, string> env = 4;
+  string user = 5;
+  string group = 6;
 }
 
 message StartNodeResponse {
@@ -44,6 +46,8 @@ message EnableNodeRequest {
   // Optional persistent launch overrides over the node TOML work_dir / [env].
   string work_dir = 9;
   map<string, string> env = 10;
+  string user = 11;
+  string group = 12;
 }
 
 message DisableNodeRequest {

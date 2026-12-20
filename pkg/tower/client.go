@@ -271,6 +271,8 @@ func adminAsk(ctx context.Context, redisURL, identity string, req proto.Message)
 type NodeLaunchOptions struct {
 	WorkDir string
 	Env     map[string]string
+	User    string
+	Group   string
 }
 
 // StartNodeAdHoc sends a StartNodeRequest to the realm Tower controller. The
@@ -332,6 +334,8 @@ type NodePolicy struct {
 	MaxBackoff  time.Duration
 	WorkDir     string
 	Env         map[string]string
+	User        string
+	Group       string
 }
 
 // EnableNode persists the enabled/auto-start policy for a node using default
@@ -355,6 +359,8 @@ func EnableNodePolicy(ctx context.Context, redisURL, identity, nodeID, configTOM
 		MaxBackoffMs: policy.MaxBackoff.Milliseconds(),
 		WorkDir:      policy.WorkDir,
 		Env:          policy.Env,
+		User:         policy.User,
+		Group:        policy.Group,
 	}
 	msg, err := adminAsk(ctx, redisURL, identity, req)
 	if err != nil {

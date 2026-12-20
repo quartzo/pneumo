@@ -73,6 +73,8 @@ func (a ActorConfig) InstanceIDs() []string {
 
 type Config struct {
 	NodeID         string             `toml:"node_id"`
+	Executable     string             `toml:"executable"`
+	Args           []string           `toml:"args"`
 	RedisURL       string             `toml:"redis_url"`
 	RedisIdentity  string             `toml:"redis_identity"`
 	MetricsAddr    string             `toml:"metrics_addr"`
@@ -80,6 +82,8 @@ type Config struct {
 	DiscoverySeeds []string           `toml:"discovery_seeds"`
 	WorkDir        string             `toml:"work_dir"`
 	Env            map[string]string  `toml:"env"`
+	User           string             `toml:"user"`
+	Group          string             `toml:"group"`
 	Supervisors    []SupervisorConfig `toml:"supervisor"`
 	Actors         []ActorConfig      `toml:"actor"`
 	DrainTimeout   Duration           `toml:"drain_timeout"`
@@ -94,7 +98,24 @@ func LoadConfig(path string) (*Config, error) {
 	return ParseConfig(string(data))
 }
 
+// ParseConfig parses and validates a node config, including resolving its
+// work_dir and environment against the current process.
 func ParseConfig(data string) (*Config, error) {
+	cfg, err := ParseConfigWithoutEnvironment(data)
+	if err != nil {
+		return nil, err
+	}
+	if err := cfg.resolveEnvironment(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// ParseConfigWithoutEnvironment parses and structurally validates a node
+// config without touching the filesystem/environment for work_dir/env. The
+// process launcher uses it before applying policy overrides; a node process
+// uses it because its cwd/env are already configured by the Tower.
+func ParseConfigWithoutEnvironment(data string) (*Config, error) {
 	var cfg Config
 	if _, err := toml.Decode(data, &cfg); err != nil {
 		return nil, fmt.Errorf("tower: decode config: %w", err)
@@ -182,6 +203,9 @@ func (c *Config) validate() error {
 	if c.DrainTimeout.Duration < 0 || c.BootTimeout.Duration < 0 {
 		return fmt.Errorf("tower: timeouts must not be negative")
 	}
+	if c.Group != "" && c.User == "" {
+		return fmt.Errorf("tower: group requires user")
+	}
 
 	supervisors := make(map[string]SupervisorConfig, len(c.Supervisors))
 	for _, s := range c.Supervisors {
@@ -249,9 +273,6 @@ func (c *Config) validate() error {
 	if err := c.validateHierarchy(); err != nil {
 		return err
 	}
-	if err := c.resolveEnvironment(); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -305,6 +326,19 @@ func effectiveEnv(overrides map[string]string) map[string]string {
 		env[key] = value
 	}
 	return env
+}
+
+func envSlice(env map[string]string) []string {
+	keys := make([]string, 0, len(env))
+	for key := range env {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, key+"="+env[key])
+	}
+	return out
 }
 
 type childRef struct {

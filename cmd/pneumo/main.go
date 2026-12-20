@@ -14,7 +14,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"pneumo/examples/pipeline"
 	towerpb "pneumo/pkg/pb/tower"
 	"pneumo/pkg/tower"
 	"pneumo/pkg/transport"
@@ -77,8 +76,8 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   pneumo tower -c <host.toml>
-  pneumo up -c <node.toml> [--workdir DIR] [--env KEY=VALUE]...
-  pneumo node enable  (--node <id> | -c <node.toml>) [--now] [--workdir DIR] [--env KEY=VALUE]...
+  pneumo up -c <node.toml> [--workdir DIR] [--env KEY=VALUE]... [--user USER] [--group GROUP]
+  pneumo node enable  (--node <id> | -c <node.toml>) [--now] [--workdir DIR] [--env KEY=VALUE]... [--user USER] [--group GROUP]
   pneumo node disable --node <id> [--now]
   pneumo node start   --node <id>
   pneumo node stop    --node <id>
@@ -102,7 +101,7 @@ func runTower(args []string) error {
 	}
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
-	daemon, err := tower.NewDaemon(host, pipeline.Factories(), logger)
+	daemon, err := tower.NewDaemon(host, logger)
 	if err != nil {
 		return err
 	}
@@ -124,6 +123,8 @@ func runUp(args []string) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	configPath := fs.String("c", "", "path to the node TOML configuration")
 	workDir := fs.String("workdir", "", "override node working directory")
+	user := fs.String("user", "", "run node process as this user (requires Tower root)")
+	group := fs.String("group", "", "run node process as this group (defaults to user's primary group)")
 	var envs envFlag
 	fs.Var(&envs, "env", "override node environment variable KEY=VALUE (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -136,7 +137,7 @@ func runUp(args []string) error {
 	if err != nil {
 		return err
 	}
-	cfg, err := tower.ParseConfig(string(raw))
+	cfg, err := tower.ParseConfigWithoutEnvironment(string(raw))
 	if err != nil {
 		return err
 	}
@@ -149,6 +150,8 @@ func runUp(args []string) error {
 	resp, err := tower.StartNodeAdHocWithOptions(startCtx, cfg, string(raw), tower.NodeLaunchOptions{
 		WorkDir: *workDir,
 		Env:     envs,
+		User:    *user,
+		Group:   *group,
 	})
 	cancelStart()
 	if err != nil {
@@ -211,6 +214,8 @@ func runNodeEnable(args []string) error {
 	backoff := fs.Duration("backoff", 0, "initial restart backoff")
 	maxBackoff := fs.Duration("max-backoff", 0, "maximum restart backoff")
 	workDir := fs.String("workdir", "", "persistent node working directory override")
+	user := fs.String("user", "", "persistent node user override (requires Tower root)")
+	group := fs.String("group", "", "persistent node group override (defaults to user's primary group)")
 	var envs envFlag
 	fs.Var(&envs, "env", "persistent node environment KEY=VALUE override (repeatable)")
 	redisURL := fs.String("redis", transport.DefaultRedisURL, "Redis URL of the realm")
@@ -246,6 +251,8 @@ func runNodeEnable(args []string) error {
 		MaxBackoff:  *maxBackoff,
 		WorkDir:     *workDir,
 		Env:         envs,
+		User:        *user,
+		Group:       *group,
 	}, *now)
 	if err != nil {
 		return err

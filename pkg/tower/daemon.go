@@ -6,21 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
-	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/BurntSushi/toml"
 	"google.golang.org/protobuf/proto"
 
 	"pneumo/pkg/actor"
-	"pneumo/pkg/observability"
 	nodecontrolpb "pneumo/pkg/pb/nodecontrol"
-	"pneumo/pkg/registry"
 	"pneumo/pkg/transport"
 )
 
@@ -64,6 +64,8 @@ type HostNodePolicy struct {
 	MaxBackoff  Duration          `toml:"max_backoff"`
 	WorkDir     string            `toml:"work_dir"`
 	Env         map[string]string `toml:"env"`
+	User        string            `toml:"user"`
+	Group       string            `toml:"group"`
 }
 
 func LoadHostConfig(path string) (*HostConfig, error) {
@@ -124,11 +126,10 @@ func LoadHostConfig(path string) (*HostConfig, error) {
 // in-process node runtimes according to its persistent policy or an ad-hoc
 // StartNodeRequest, and is the only component allowed to launch nodes.
 type Daemon struct {
-	host      *HostConfig
-	realm     uint64
-	log       *slog.Logger
-	factories map[string]actor.Factory
-	now       func() time.Time
+	host  *HostConfig
+	realm uint64
+	log   *slog.Logger
+	now   func() time.Time
 
 	tr  *transport.Redis
 	rt  *actor.Runtime
@@ -165,11 +166,15 @@ type policyEntry struct {
 	MaxBackoffMS int64             `json:"max_backoff_ms"`
 	WorkDir      string            `json:"work_dir,omitempty"`
 	Env          map[string]string `json:"env,omitempty"`
+	User         string            `json:"user,omitempty"`
+	Group        string            `json:"group,omitempty"`
 }
 
 type nodeLaunchOverrides struct {
 	WorkDir string
 	Env     map[string]string
+	User    string
+	Group   string
 }
 
 type nodeRestartPolicy struct {
@@ -220,6 +225,8 @@ func policyEntryFromHost(nodeID, configTOML string, p HostNodePolicy) (*policyEn
 		entry.MaxBackoffMS = p.MaxBackoff.Duration.Milliseconds()
 	}
 	entry.WorkDir = p.WorkDir
+	entry.User = p.User
+	entry.Group = p.Group
 	if len(p.Env) > 0 {
 		entry.Env = make(map[string]string, len(p.Env))
 		for k, v := range p.Env {
@@ -264,11 +271,14 @@ func (e *policyEntry) normalize() error {
 	if e.MaxBackoffMS < e.BackoffMS {
 		return fmt.Errorf("max_backoff_ms must be >= backoff_ms")
 	}
+	if e.Group != "" && e.User == "" {
+		return fmt.Errorf("group requires user")
+	}
 	return validateEnv(e.Env)
 }
 
 func (e *policyEntry) launchOverrides() nodeLaunchOverrides {
-	out := nodeLaunchOverrides{WorkDir: e.WorkDir}
+	out := nodeLaunchOverrides{WorkDir: e.WorkDir, User: e.User, Group: e.Group}
 	if len(e.Env) > 0 {
 		out.Env = make(map[string]string, len(e.Env))
 		for k, v := range e.Env {
@@ -315,17 +325,14 @@ type nodeHealth struct {
 type nodeUnit struct {
 	alias        string
 	nodeInstance uint64
-	tower        *Tower
-	registry     *registry.Service
-	tr           *transport.Redis
-	metricsSrv   *http.Server
-	metricsLn    net.Listener
-	cancel       context.CancelFunc
-	stopCh       chan struct{}
-	stopOnce     sync.Once
+	cmd          *exec.Cmd
+	configPath   string
+	procDone     chan struct{}
+	exitErr      error
+	drainTimeout time.Duration
 }
 
-func NewDaemon(host *HostConfig, factories map[string]actor.Factory, logger *slog.Logger) (*Daemon, error) {
+func NewDaemon(host *HostConfig, logger *slog.Logger) (*Daemon, error) {
 	if host == nil {
 		return nil, fmt.Errorf("tower: host config is required")
 	}
@@ -349,16 +356,15 @@ func NewDaemon(host *HostConfig, factories map[string]actor.Factory, logger *slo
 		return nil, err
 	}
 	return &Daemon{
-		host:      host,
-		realm:     realm,
-		log:       logger,
-		factories: factories,
-		now:       time.Now,
-		tr:        tr,
-		units:     make(map[string]*nodeUnit),
-		health:    make(map[string]*nodeHealth),
-		policy:    make(map[string]*policyEntry),
-		ready:     make(chan struct{}),
+		host:   host,
+		realm:  realm,
+		log:    logger,
+		now:    time.Now,
+		tr:     tr,
+		units:  make(map[string]*nodeUnit),
+		health: make(map[string]*nodeHealth),
+		policy: make(map[string]*policyEntry),
+		ready:  make(chan struct{}),
 	}, nil
 }
 
@@ -411,7 +417,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.log.Error("host policy: read node config failed", "config", policy.Config, "err", err)
 			continue
 		}
-		cfg, err := ParseConfig(string(raw))
+		cfg, err := ParseConfigWithoutEnvironment(string(raw))
 		if err != nil {
 			d.log.Error("host policy: invalid node config", "config", policy.Config, "err", err)
 			continue
@@ -461,7 +467,7 @@ func (d *Daemon) autoStartNode(entry *policyEntry) {
 			return
 		}
 		rs := d.healthForLocked(entry.NodeID)
-		d.scheduleFailureLocked(entry.NodeID, entry, rs, "auto-start: "+err.Error())
+		d.scheduleFailureLocked(entry.NodeID, entry, rs, "auto-start: "+err.Error(), true)
 	}
 }
 
@@ -515,7 +521,12 @@ func (d *Daemon) handleControl(_ context.Context, msg *actor.Message) (proto.Mes
 	switch payload := msg.Payload.(type) {
 	case *nodecontrolpb.StartNodeRequest:
 		configTOML := payload.GetConfigToml()
-		overrides := nodeLaunchOverrides{WorkDir: payload.GetWorkDir(), Env: payload.GetEnv()}
+		overrides := nodeLaunchOverrides{
+			WorkDir: payload.GetWorkDir(),
+			Env:     payload.GetEnv(),
+			User:    payload.GetUser(),
+			Group:   payload.GetGroup(),
+		}
 		if configTOML == "" {
 			entry := d.policyFor(payload.GetNodeId())
 			if entry == nil {
@@ -649,19 +660,59 @@ func (d *Daemon) resetTimersLocked(rs *nodeHealth) {
 	rs.gen++
 }
 
-// startUnit launches a node under the lifecycle lock.
+// startUnit launches a node process under the lifecycle lock.
 func (d *Daemon) startUnit(ctx context.Context, configTOML string, manual bool, overrides nodeLaunchOverrides) (*nodeUnit, error) {
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
 	return d.startUnitOp(ctx, configTOML, manual, overrides)
 }
 
-// startUnitOp parses the node TOML, enforces the daemon realm, allocates a
-// fresh node_instance_id, and starts the node runtime in-process. The node
-// cannot choose its instance identity or bypass this launcher. The caller must
-// hold opMu.
+func resolveExecutable(path string) (string, error) {
+	if path == "" {
+		return "", fmt.Errorf("node config requires executable")
+	}
+	if !strings.ContainsRune(path, os.PathSeparator) {
+		found, err := exec.LookPath(path)
+		if err != nil {
+			return "", err
+		}
+		return found, nil
+	}
+	if !filepath.IsAbs(path) {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+		path = abs
+	}
+	return filepath.Clean(path), nil
+}
+
+func sanitizeAlias(alias string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
+			return r
+		}
+		return '_'
+	}, alias)
+	if clean == "" {
+		return "node"
+	}
+	return clean
+}
+
+func (d *Daemon) unregisterNodeAlias(alias string, instance uint64) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_ = d.tr.UnregisterNode(ctx, alias, instance)
+}
+
+// startUnitOp validates the node config, writes a launch config file, starts
+// the node executable with Tower-issued identity/environment, and waits until
+// the process registers its node_instance alias in Redis. The caller must hold
+// opMu.
 func (d *Daemon) startUnitOp(ctx context.Context, configTOML string, manual bool, overrides nodeLaunchOverrides) (*nodeUnit, error) {
-	cfg, err := ParseConfig(configTOML)
+	cfg, err := ParseConfigWithoutEnvironment(configTOML)
 	if err != nil {
 		return nil, err
 	}
@@ -676,8 +727,24 @@ func (d *Daemon) startUnitOp(ctx context.Context, configTOML string, manual bool
 			cfg.Env[k] = v
 		}
 	}
+	if overrides.User != "" {
+		cfg.User = overrides.User
+	}
+	if overrides.Group != "" {
+		cfg.Group = overrides.Group
+	}
 	if err := cfg.resolveEnvironment(); err != nil {
 		return nil, err
+	}
+	if cfg.Group != "" && cfg.User == "" {
+		return nil, fmt.Errorf("node %q: group requires user", cfg.NodeID)
+	}
+	cred, err := resolveCredential(cfg.User, cfg.Group)
+	if err != nil {
+		return nil, fmt.Errorf("node %q credentials: %w", cfg.NodeID, err)
+	}
+	if cred != nil && os.Geteuid() != 0 {
+		return nil, fmt.Errorf("node %q requests user=%q group=%q but Tower effective uid is %d; root is required to drop privileges", cfg.NodeID, cfg.User, cfg.Group, os.Geteuid())
 	}
 	realm, err := transport.RedisRealmFromIdentity(cfg.RedisIdentity)
 	if err != nil {
@@ -686,95 +753,120 @@ func (d *Daemon) startUnitOp(ctx context.Context, configTOML string, manual bool
 	if realm != d.realm {
 		return nil, fmt.Errorf("node %q belongs to realm %016x, Tower realm is %016x", cfg.NodeID, realm, d.realm)
 	}
-	// The Tower host owns the realm endpoint: a node cannot redirect itself to
-	// another Redis or choose another advertised identity.
-	cfg.RedisURL = d.host.RedisURL
-	cfg.RedisIdentity = d.host.RedisIdentity
+	execPath, err := resolveExecutable(cfg.Executable)
+	if err != nil {
+		return nil, fmt.Errorf("node %q executable: %w", cfg.NodeID, err)
+	}
 	policy := d.policyFor(cfg.NodeID)
 
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if d.closed {
+		d.mu.Unlock()
 		return nil, fmt.Errorf("tower is shutting down")
 	}
 	if _, exists := d.units[cfg.NodeID]; exists {
+		d.mu.Unlock()
 		return nil, fmt.Errorf("node %q is already running", cfg.NodeID)
+	}
+	d.mu.Unlock()
+
+	configFile, err := os.CreateTemp("", "pneumo-node-"+sanitizeAlias(cfg.NodeID)+"-*.toml")
+	if err != nil {
+		return nil, fmt.Errorf("node %q config file: %w", cfg.NodeID, err)
+	}
+	configPath := configFile.Name()
+	cleanupConfig := func() { _ = os.Remove(configPath) }
+	if _, err := configFile.WriteString(configTOML); err != nil {
+		_ = configFile.Close()
+		cleanupConfig()
+		return nil, err
+	}
+	if err := configFile.Close(); err != nil {
+		cleanupConfig()
+		return nil, err
+	}
+	if cred != nil {
+		if err := os.Chown(configPath, int(cred.Uid), int(cred.Gid)); err != nil {
+			cleanupConfig()
+			return nil, fmt.Errorf("node %q chown config: %w", cfg.NodeID, err)
+		}
+		if err := os.Chmod(configPath, 0o600); err != nil {
+			cleanupConfig()
+			return nil, err
+		}
 	}
 
 	nodeInstance := transport.RandomNodeInstanceID()
-	unitCtx, cancelUnit := context.WithCancel(context.Background())
-	tr, err := transport.NewRedis(transport.RedisConfig{
-		URL:          cfg.RedisURL,
-		Identity:     cfg.RedisIdentity,
-		Realm:        realm,
-		NodeInstance: nodeInstance,
-		NodeAlias:    cfg.NodeID,
-		Peers:        cfg.PeerURLs(),
-		Seeds:        cfg.DiscoverySeeds,
-		Logger:       d.log,
-	})
-	if err != nil {
-		cancelUnit()
-		return nil, err
-	}
-	if err := tr.Start(unitCtx); err != nil {
-		cancelUnit()
-		return nil, err
-	}
+	env := effectiveEnv(cfg.Env)
+	env["PNEUMO_NODE_CONFIG"] = configPath
+	env["PNEUMO_NODE_ID"] = cfg.NodeID
+	env["PNEUMO_NODE_INSTANCE"] = strconv.FormatUint(nodeInstance, 10)
+	env["PNEUMO_REALM"] = strconv.FormatUint(d.realm, 10)
+	env["PNEUMO_REDIS_URL"] = d.host.RedisURL
+	env["PNEUMO_REDIS_IDENTITY"] = d.host.RedisIdentity
 
-	metrics := observability.NewMetrics(cfg.NodeID)
-	ln, err := net.Listen("tcp", cfg.MetricsAddr)
-	if err != nil {
-		_ = tr.Close()
-		cancelUnit()
-		return nil, fmt.Errorf("metrics listen %s: %w", cfg.MetricsAddr, err)
+	cmd := exec.Command(execPath, cfg.Args...)
+	cmd.Dir = cfg.WorkDir
+	cmd.Env = envSlice(env)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	sysProcAttr := &syscall.SysProcAttr{Setpgid: true}
+	if cred != nil {
+		sysProcAttr.Credential = cred
 	}
-	metricsSrv := &http.Server{Handler: metrics.Handler()}
-	go func() {
-		if err := metricsSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			d.log.Error("metrics server stopped", "node_id", cfg.NodeID, "err", err)
-		}
-	}()
-
-	rt := actor.NewRuntime(realm, nodeInstance, cfg.NodeID, tr, metrics)
-	reg := registry.NewService(rt)
-	rt.SetNameRegistry(reg)
-	tw, err := New(Options{
-		Config:           cfg,
-		Runtime:          rt,
-		Metrics:          metrics,
-		Bus:              observability.NewEventBus(),
-		Factories:        d.factories,
-		Logger:           d.log,
-		DisableDirectory: true,
-	})
-	if err == nil {
-		err = tw.Boot(unitCtx)
-	}
-	if err != nil {
-		if tw != nil {
-			tw.Shutdown()
-		}
-		reg.Close()
-		ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = metricsSrv.Shutdown(ctx2)
-		cancel2()
-		_ = ln.Close()
-		_ = tr.Close()
-		cancelUnit()
-		return nil, err
+	cmd.SysProcAttr = sysProcAttr
+	if err := cmd.Start(); err != nil {
+		cleanupConfig()
+		return nil, fmt.Errorf("start node %q executable %q: %w", cfg.NodeID, execPath, err)
 	}
 	u := &nodeUnit{
 		alias:        cfg.NodeID,
 		nodeInstance: nodeInstance,
-		tower:        tw,
-		registry:     reg,
-		tr:           tr,
-		metricsSrv:   metricsSrv,
-		metricsLn:    ln,
-		cancel:       cancelUnit,
-		stopCh:       make(chan struct{}),
+		cmd:          cmd,
+		configPath:   configPath,
+		procDone:     make(chan struct{}),
+		drainTimeout: cfg.DrainTimeout.Duration,
 	}
+	go func() {
+		err := cmd.Wait()
+		u.exitErr = err
+		close(u.procDone)
+	}()
+
+	bootTimeout := cfg.BootTimeout.Duration
+	if bootTimeout <= 0 {
+		bootTimeout = 30 * time.Second
+	}
+	timer := time.NewTimer(bootTimeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	ready := false
+	for !ready {
+		select {
+		case <-u.procDone:
+			d.unregisterNodeAlias(cfg.NodeID, nodeInstance)
+			cleanupConfig()
+			if u.exitErr != nil {
+				return nil, fmt.Errorf("node %q exited during boot: %w", cfg.NodeID, u.exitErr)
+			}
+			return nil, fmt.Errorf("node %q exited during boot", cfg.NodeID)
+		case <-timer.C:
+			d.killProcess(u)
+			d.unregisterNodeAlias(cfg.NodeID, nodeInstance)
+			cleanupConfig()
+			return nil, fmt.Errorf("node %q did not register in Redis within %s", cfg.NodeID, bootTimeout)
+		case <-ticker.C:
+			listCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			nodes, err := d.tr.ListNodes(listCtx)
+			cancel()
+			if err == nil && nodes[cfg.NodeID] == nodeInstance {
+				ready = true
+			}
+		}
+	}
+
+	d.mu.Lock()
 	d.units[cfg.NodeID] = u
 	rs := d.healthForLocked(cfg.NodeID)
 	d.resetTimersLocked(rs)
@@ -791,17 +883,51 @@ func (d *Daemon) startUnitOp(ctx context.Context, configTOML string, manual bool
 			rs.stableTimer = time.AfterFunc(window, func() { d.onStableTimer(cfg.NodeID, u, gen) })
 		}
 	}
+	d.mu.Unlock()
 	go d.watchUnit(u)
-	d.log.Info("node launched by tower", "node_id", cfg.NodeID, "node_instance_id", nodeInstance)
+	d.log.Info("node process launched by tower", "node_id", cfg.NodeID, "node_instance_id", nodeInstance, "pid", cmd.Process.Pid, "user", cfg.User, "group", cfg.Group)
 	return u, nil
 }
 
-func (d *Daemon) watchUnit(u *nodeUnit) {
-	select {
-	case appID := <-u.tower.RootDone():
-		d.handleUnitFailure(u, "application "+appID+" terminated")
-	case <-u.stopCh:
+func (d *Daemon) signalProcess(u *nodeUnit, sig syscall.Signal) {
+	if u.cmd == nil || u.cmd.Process == nil {
+		return
 	}
+	_ = syscall.Kill(-u.cmd.Process.Pid, sig)
+}
+
+func (d *Daemon) killProcess(u *nodeUnit) {
+	d.signalProcess(u, syscall.SIGKILL)
+	select {
+	case <-u.procDone:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+func (d *Daemon) terminateProcess(u *nodeUnit) {
+	if u.cmd != nil && u.cmd.Process != nil {
+		d.signalProcess(u, syscall.SIGTERM)
+		wait := u.drainTimeout
+		if wait <= 0 {
+			wait = 5 * time.Second
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-u.procDone:
+			timer.Stop()
+		case <-timer.C:
+			d.signalProcess(u, syscall.SIGKILL)
+			<-u.procDone
+		}
+	}
+	if u.configPath != "" {
+		_ = os.Remove(u.configPath)
+	}
+}
+
+func (d *Daemon) watchUnit(u *nodeUnit) {
+	<-u.procDone
+	d.handleUnitExit(u, u.exitErr)
 }
 
 func (d *Daemon) onStableTimer(alias string, u *nodeUnit, gen uint64) {
@@ -819,7 +945,7 @@ func (d *Daemon) onStableTimer(alias string, u *nodeUnit, gen uint64) {
 	d.log.Info("node stable; failure counter reset", "node_id", alias)
 }
 
-func (d *Daemon) handleUnitFailure(u *nodeUnit, reason string) {
+func (d *Daemon) handleUnitExit(u *nodeUnit, exitErr error) {
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
 
@@ -834,8 +960,15 @@ func (d *Daemon) handleUnitFailure(u *nodeUnit, reason string) {
 	rs.state = nodeStateFailed
 	d.mu.Unlock()
 
-	d.teardownUnit(u)
-	d.log.Error("node unit failed", "node_id", u.alias, "node_instance_id", u.nodeInstance, "reason", reason)
+	d.unregisterNodeAlias(u.alias, u.nodeInstance)
+	if u.configPath != "" {
+		_ = os.Remove(u.configPath)
+	}
+	reason := "process exited cleanly"
+	if exitErr != nil {
+		reason = "process exited: " + exitErr.Error()
+	}
+	d.log.Error("node process exited", "node_id", u.alias, "node_instance_id", u.nodeInstance, "reason", reason, "pid", cmdPID(u))
 
 	policy := d.policyFor(u.alias)
 	d.mu.Lock()
@@ -848,13 +981,24 @@ func (d *Daemon) handleUnitFailure(u *nodeUnit, reason string) {
 		rs.state = nodeStateFailed
 		return
 	}
-	d.scheduleFailureLocked(u.alias, policy, rs, reason)
+	d.scheduleFailureLocked(u.alias, policy, rs, reason, exitErr != nil)
 }
 
-func (d *Daemon) scheduleFailureLocked(alias string, policy *policyEntry, rs *nodeHealth, reason string) {
+func cmdPID(u *nodeUnit) int {
+	if u.cmd == nil || u.cmd.Process == nil {
+		return 0
+	}
+	return u.cmd.Process.Pid
+}
+
+func (d *Daemon) scheduleFailureLocked(alias string, policy *policyEntry, rs *nodeHealth, reason string, failed bool) {
 	rp := policy.restartPolicy()
-	if rp.Restart == nodeRestartNever {
-		rs.state = nodeStateFailed
+	if rp.Restart == nodeRestartNever || (rp.Restart == nodeRestartOnFailure && !failed) {
+		if failed {
+			rs.state = nodeStateFailed
+		} else {
+			rs.state = nodeStateStopped
+		}
 		rs.nextRestart = time.Time{}
 		return
 	}
@@ -938,7 +1082,7 @@ func (d *Daemon) onRestartTimer(alias string, gen uint64) {
 			d.mu.Unlock()
 			return
 		}
-		d.scheduleFailureLocked(alias, policy, rs, "restart: "+err.Error())
+		d.scheduleFailureLocked(alias, policy, rs, "restart: "+err.Error(), true)
 		d.mu.Unlock()
 		return
 	}
@@ -949,7 +1093,7 @@ func (d *Daemon) onRestartTimer(alias string, gen uint64) {
 	d.mu.Unlock()
 }
 
-// stopUnit stops a running node or cancels a pending backoff restart.
+// stopUnit stops a running node process or cancels a pending backoff restart.
 func (d *Daemon) stopUnit(alias string, strict bool) error {
 	d.opMu.Lock()
 	defer d.opMu.Unlock()
@@ -972,8 +1116,9 @@ func (d *Daemon) stopUnitOp(alias string, strict bool) error {
 	}
 	d.mu.Unlock()
 	if u != nil {
-		d.teardownUnit(u)
-		d.log.Info("node stopped by tower", "node_id", alias)
+		d.terminateProcess(u)
+		d.unregisterNodeAlias(u.alias, u.nodeInstance)
+		d.log.Info("node process stopped by tower", "node_id", alias, "pid", cmdPID(u))
 		return nil
 	}
 	if pending {
@@ -984,20 +1129,6 @@ func (d *Daemon) stopUnitOp(alias string, strict bool) error {
 		return fmt.Errorf("node %q is not running", alias)
 	}
 	return nil
-}
-
-func (d *Daemon) teardownUnit(u *nodeUnit) {
-	u.stopOnce.Do(func() {
-		close(u.stopCh)
-		u.tower.Shutdown()
-		u.registry.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = u.metricsSrv.Shutdown(ctx)
-		cancel()
-		_ = u.metricsLn.Close()
-		_ = u.tr.Close()
-		u.cancel()
-	})
 }
 
 // ---- Persistent policy ------------------------------------------------------
@@ -1063,7 +1194,7 @@ func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontro
 	var cfg *Config
 	if req.GetConfigToml() != "" {
 		var err error
-		cfg, err = ParseConfig(req.GetConfigToml())
+		cfg, err = ParseConfigWithoutEnvironment(req.GetConfigToml())
 		if err != nil {
 			return nil, err
 		}
@@ -1126,6 +1257,12 @@ func (d *Daemon) enablePolicy(req *nodecontrolpb.EnableNodeRequest) (*nodecontro
 		for k, v := range req.GetEnv() {
 			entry.Env[k] = v
 		}
+	}
+	if req.GetUser() != "" {
+		entry.User = req.GetUser()
+	}
+	if req.GetGroup() != "" {
+		entry.Group = req.GetGroup()
 	}
 	if err := entry.normalize(); err != nil {
 		d.policyMu.Unlock()

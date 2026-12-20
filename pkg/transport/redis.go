@@ -572,6 +572,25 @@ func (t *Redis) ResolveNode(ctx context.Context, alias string) (uint64, uint64, 
 	return 0, 0, fmt.Errorf("transport: node alias %q not found", alias)
 }
 
+// UnregisterNode removes alias from the realm node directory only when it
+// still points to instance (the Tower uses this after a killed/crashed node).
+func (t *Redis) UnregisterNode(ctx context.Context, alias string, instance uint64) error {
+	if alias == "" || instance == 0 {
+		return nil
+	}
+	val, err := t.client.HGet(ctx, nodesKey(t.realm), alias).Result()
+	if err == redis.Nil {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if val != strconv.FormatUint(instance, 10) {
+		return nil
+	}
+	return t.client.HDel(ctx, nodesKey(t.realm), alias).Err()
+}
+
 func (t *Redis) ListNodes(ctx context.Context) (map[string]uint64, error) {
 	raw, err := t.client.HGetAll(ctx, nodesKey(t.realm)).Result()
 	if err != nil {

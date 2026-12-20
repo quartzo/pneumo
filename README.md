@@ -19,7 +19,7 @@ ActorRef = (realm, node_instance, actor_id)
 ```
 
 - **`realm`**: `uint64` derived from the **advertised Redis identity** (`redis_identity`, canonical `host:port`, lower-case, explicit port) using SHA-256 truncated to 64 bits. Scheme, credentials, and DB number are connection details and do not change the realm. `redis_identity` defaults from `redis_url`; for the local `localhost/loopback:6379` endpoint it defaults to `<hostname>:6379` so different machines do not all hash to the same realm. `0` is reserved/invalid.
-- **`node_instance`**: random non-zero `uint64` generated on every node boot. It is not configured and is never reused by design, even if Redis is flushed.
+- **`node_instance`**: random non-zero `uint64` issued by the local Tower on every node launch. The node process cannot choose it; it is never reused by design, even if Redis is flushed.
 - **`actor_id`**: monotonic local `uint64`, never reused during that node instance. IDs `1` and `2` are reserved for the node-local registry and the reply inbox.
 - **Node alias**: operator-facing name (`node_id` in TOML, e.g. `node-a`). It is **not** part of the mailbox identity. Each node registers `alias -> node_instance` in a small Redis hash used for boot-time dependency resolution and CLI discovery.
 - **Well-known actor names** (`worker-0`, `router`, `aggregator`, `__tower`) exist only in the node-local registry and never travel in envelopes.
@@ -78,9 +78,9 @@ node runtime
 - A supervisor starts children in order, monitors each one, and receives `MonitorDown` in its mailbox.
 - `one_for_one` restarts only the failed child; `rest_for_one` restarts the failed child and later siblings; `one_for_all` restarts every child.
 - Each supervisor has its own `max_restarts`/`window`. Exhaustion terminates the supervisor, stops/removes its children, and sends `DOWN` to its parent supervisor, which applies its own strategy/budget.
-- Root exhaustion affects only that application; other applications in the runtime are unaffected. The Tower actor remains available.
+- Root exhaustion affects that application; the node process observes the unexpected root termination, exits non-zero, and the local Tower applies the node restart policy (with a fresh process and `node_instance_id`).
 - Local `depends_on` cannot cross root applications. Remote dependencies are awaited by node alias + actor name lookup.
-- The node manager (`pkg/tower`) starts/stops application roots; the Tower system actor only serves control/observability.
+- Inside the node process, the node manager (`pkg/tower`) starts/stops application roots; the node-local Tower actor (`__tower`) only serves control/observability. The realm Tower daemon supervises the node executable process.
 
 ## Transport: Redis Pub/Sub
 
@@ -130,29 +130,62 @@ It is also registered under the local name `__directory`. Node instance `0` is a
 ## Layout
 
 ```text
-proto/                      Protobuf contracts
-cmd/pneumo/                 CLI: up and tree
-cmd/protoc-gen-pneumo/      generator for typed handlers and clients
-pkg/actor/                  Runtime, numeric ActorRef, Target/name, Mailbox, Tell, Ask, Loop, Monitor/DOWN
-pkg/supervisor/             actor supervisors, strategies, hierarchy, observable ViewStore
-pkg/registry/               node-local registry system actor
-pkg/transport/              Transport interface + Redis Pub/Sub implementation
-pkg/tower/                  TOML, node manager, Tower actor, temporary CLI actor node
-pkg/observability/          low-cardinality Prometheus metrics and event bus
-examples/pipeline/          Source -> Router -> Workers -> Aggregator PoC + TOMLs
+proto/                          Protobuf contracts
+cmd/pneumo/                     CLI: tower, node policy/status, up (ad-hoc request), tree
+cmd/protoc-gen-pneumo/          generator for typed handlers and clients
+pkg/actor/                      Runtime, numeric ActorRef, Target/name, Mailbox, Tell, Ask, Loop, Monitor/DOWN
+pkg/supervisor/                 actor supervisors, strategies, hierarchy, observable ViewStore
+pkg/registry/                   node-local registry system actor
+pkg/transport/                  Transport interface + Redis Pub/Sub implementation
+pkg/tower/                      TOML, node runtime manager, Tower actor, realm daemon/process supervisor, CLI client
+pkg/observability/              low-cardinality Prometheus metrics and event bus
+examples/pipeline/              Source -> Router -> Workers -> Aggregator PoC + TOMLs
+examples/pipeline/cmd/node/     pipeline-node executable (registers example factories)
 ```
 
 ## Tower host: launch authority
 
-A realm Tower runs as a daemon (`pneumo tower -c host.toml`). It is the only component allowed to launch nodes:
+A realm Tower runs as a daemon (`pneumo tower -c host.toml`). It is the only component allowed to launch nodes, and it launches each node as a separate OS process:
 
-- allocates a fresh random `node_instance_id` for each launch (a node cannot choose its own);
-- enforces that the node config belongs to the Tower realm and overrides its Redis connection/identity with the host realm endpoint;
-- starts/stops in-process node runtimes (transport, runtime, registry, local Tower control actor, application roots, metrics);
+- allocates a fresh random `node_instance_id` for each launch (the node process receives it but cannot choose it);
+- enforces that the node config belongs to the Tower realm and passes the host Redis endpoint/identity to the child;
+- launches the node executable with `os/exec`, setting the process `work_dir`, environment, arguments, credentials (`user`/`group`), and a materialized config path;
+- waits until the new process registers its `node_instance_id` under the node alias in the realm Redis directory;
+- stops nodes with `SIGTERM` to the process group, falling back to `SIGKILL` after the drain timeout;
 - runs the reserved realm system actors at `(realm, 0, SystemDirectoryActorID=3)` and `(realm, 0, SystemTowerControllerActorID=4)`;
 - owns the persistent boot policy (`[[node]] config=... auto_start=...`) including restart policy and exponential backoff;
-- supervises node units: when an application root terminates unexpectedly the unit is torn down and restarted with a new `node_instance_id` according to policy;
+- supervises node processes: process exit (including an application root supervisor terminating), kill, or failed boot start is treated as a node failure and restarted with a new `node_instance_id` according to policy;
 - accepts `StartNodeRequest`, `StopNodeRequest`, `EnableNodeRequest`, `DisableNodeRequest` and `ListNodeStatusesRequest` messages at the reserved controller mailbox.
+
+### Node executable contract
+
+A node TOML names the executable (`executable`, plus optional `args`). The executable can be any language/program that speaks the Pneumo actor wire protocol. The Tower passes the Tower-issued identity and realm endpoint through environment variables:
+
+```text
+PNEUMO_NODE_CONFIG     path to the materialized node TOML
+PNEUMO_NODE_ID         node alias (must match config node_id)
+PNEUMO_NODE_INSTANCE   Tower-issued node_instance_id
+PNEUMO_REALM           realm id (decimal check)
+PNEUMO_REDIS_URL       realm Redis URL
+PNEUMO_REDIS_IDENTITY  realm advertised Redis identity
+```
+
+The Go runtime helper `tower.RunNode` (used by `examples/pipeline/cmd/node`) parses the config, connects to Redis, starts the actor runtime/registry/metrics/supervisor tree, and exits non-zero if an application root terminates. A node executable registers its own factories; the Tower binary does not embed them. Changing node code means replacing the executable and restarting that node, not restarting the Tower.
+
+### Per-node user and group
+
+When a node config sets `user` (and optionally `group`), the Tower launches the child process with dropped Unix credentials:
+
+```toml
+user = "nodea"    # username or numeric uid
+group = "nodea"   # group name or numeric gid; defaults to user's primary group
+```
+
+- The Tower must be running as root (`euid 0`); otherwise launch is rejected. The Tower process itself keeps its privileges to supervise children.
+- The child's supplementary groups are cleared, and it runs with the configured real/effective UID/GID.
+- The materialized node config file is chowned to the target user/group with mode `0600` so the child can read it.
+- The node's `work_dir` and executable must be accessible by the target user; privileged metrics ports (<1024) cannot be bound after dropping.
+- The same `user`/`group` overrides are available in ad-hoc requests (`--user`, `--group`), persistent policy (`pneumo node enable --user --group`), host `[[node]]`, and the controller protobuf messages.
 
 ### Node commands (systemd-like)
 
@@ -161,7 +194,8 @@ A realm Tower runs as a daemon (`pneumo tower -c host.toml`). It is the only com
 ./bin/pneumo node enable  --node node-b          # enable an already stored node definition
 ./bin/pneumo node enable  --node node-b --restart on_failure --max-restarts 5 \
   --window 60s --backoff 1s --max-backoff 60s    # configure restart policy
-./bin/pneumo node enable  --node node-b --workdir /srv/node-b --env MODE=prod --env DEBUG=0
+./bin/pneumo node enable  --node node-b --workdir /srv/node-b --env MODE=prod --env DEBUG=0 \
+  --user nodeb --group nodeb
 ./bin/pneumo node disable --node node-b --now    # disable persistent auto-start and stop now
 ./bin/pneumo node start   --node node-b          # start a configured node without changing policy
 ./bin/pneumo node stop    --node node-b          # stop a running node without changing policy
@@ -183,11 +217,11 @@ backoff = "1s"            # first retry delay
 max_backoff = "60s"       # exponential backoff cap
 ```
 
-- A node unit fails when any application root supervisor terminates (for example after its actor restart intensity is exhausted) or its automatic boot attempt fails.
+- A node unit fails when its process exits non-zero/is killed, when any application root supervisor terminates (for example after its actor restart intensity is exhausted), or when its automatic boot attempt fails. `on_failure` restarts failures; `always` also restarts an unexpected clean exit; `never` does not restart. Explicit stop always cancels restarts.
 - Retries use exponential backoff: `backoff * 2^(failures-1)`, capped at `max_backoff`.
 - Once failures exceed `max_restarts`, the node enters `crash_loop` and stops retrying until a manual `node start` (which resets the failure counter) or policy change.
 - After the node runs without failure for `window`, the consecutive failure counter resets.
-- Every relaunch allocates a fresh `node_instance_id`; the old incarnation is torn down and its node alias removed before retry.
+- Every relaunch spawns a fresh process with a fresh `node_instance_id`; the old process is terminated and its node alias removed before retry.
 - Explicit `node stop` or `node disable --now` cancels a pending backoff restart; `disable` alone only changes boot enablement. Ad-hoc `pneumo up` nodes have no stored policy and therefore do not restart automatically.
 
 `node` commands accept `--redis` and `--redis-identity` (default `redis://127.0.0.1:6379` derived identity). `enable`/`disable` write a `<host.toml>.policy.json` sidecar (override with `policy_file = "..."`), atomically, so enabled state, restart policy and dynamically added node definitions survive Tower restarts. Static `[[node]]` entries in the host TOML remain the authoritative unit definition; the sidecar persists enable/disable and restart-policy overrides.
@@ -196,12 +230,12 @@ Ad-hoc CLI:
 
 ```bash
 ./bin/pneumo up -c node.toml          # asks the realm Tower to start ephemerally; waits for Ctrl-C, then asks it to stop
-./bin/pneumo up -c node.toml --workdir /srv/node --env MODE=ad-hoc --env TRACE=1
+./bin/pneumo up -c node.toml --workdir /srv/node --env MODE=ad-hoc --env TRACE=1 --user nodea --group nodea
 ```
 
-`--workdir` and repeatable `--env KEY=VALUE` are per-launch overrides over the node TOML for ad-hoc requests; on `node enable` they are persisted as policy overrides across restarts. Request/policy overrides win over node TOML values; env maps are merged key by key over the inherited daemon environment.
+`--workdir`, `--user`, `--group`, and repeatable `--env KEY=VALUE` are per-launch overrides over the node TOML for ad-hoc requests; on `node enable` they are persisted as policy overrides across restarts. Request/policy overrides win over node TOML values; env maps are merged key by key over the inherited daemon environment.
 
-`pneumo up` no longer starts a runtime by itself. If the realm Tower is not running, it fails. Directory/registry state and all node names are written only after the Tower authorizes and starts the node. Ad-hoc `up` does not alter persistent policy.
+`pneumo up` does not execute the node itself. If the realm Tower is not running, it fails. Directory/registry state and all node names are written only after the Tower authorizes and launches the executable. Ad-hoc `up` does not alter persistent policy.
 
 ### Management from actors
 
@@ -231,7 +265,7 @@ Start Redis if needed, for example:
 redis-server --port 6379
 ```
 
-### 1. Monolith, everything in memory
+### 1. Monolith, one node process
 
 Start the realm Tower (policy with no auto-start nodes):
 
@@ -245,7 +279,7 @@ In another terminal, send an ad-hoc start request and keep it attached until `Ct
 ./bin/pneumo up -c examples/pipeline/pneumo.monolith.toml
 ```
 
-The Tower allocates `node_instance_id`, launches the node in-process, and stops it when `pneumo up` receives `Ctrl-C`. All actors run in one node runtime and application traffic uses the in-memory fast path. Source sends 120 tasks, every 17th with `should_panic=true`: 7 panics and typically 113 completed results.
+`make build` builds both `bin/pneumo` and `bin/pipeline-node`. The Tower allocates `node_instance_id`, launches `bin/pipeline-node` as a separate OS process, and stops that process when `pneumo up` receives `Ctrl-C`. All actors run inside the node process and same-node application traffic uses the in-memory fast path. Source sends 120 tasks, every 17th with `should_panic=true`: 7 panics and typically 113 completed results. Run commands from the repository root so the relative `executable = "./bin/pipeline-node"` resolves against the Tower cwd.
 
 ### 2. Distributed cold start across two realms via Tower policy
 
@@ -268,7 +302,7 @@ Terminal B (realm B, auto-starts `pneumo.node-b.toml`):
 ./bin/pneumo tower -c examples/pipeline/tower.node-b.toml
 ```
 
-Each Tower loads its persistent `[[node]]` policy, allocates the node instance, and launches the node. The host configs also declare each other under `discovery_seeds`. There is no shared Redis: A uses `6379`, B uses `6380`; cross-realm envelopes are published directly on the destination Redis using configured peers and verified route hints.
+Each Tower loads its persistent `[[node]]` policy, allocates the node instance, and launches its node executable process. The host configs also declare each other under `discovery_seeds`. There is no shared Redis: A uses `6379`, B uses `6380`; cross-realm envelopes are published directly on the destination Redis using configured peers and verified route hints.
 
 ### 3. Live tree and metrics
 
@@ -313,13 +347,17 @@ Examples are in `examples/pipeline/*.toml`:
 
 ```toml
 node_id = "host-a"               # operator-facing alias, not part of ActorRef
+executable = "./bin/pipeline-node" # node process executable (absolute, relative to Tower cwd, or PATH)
+# args = ["--flag", "value"]       # optional executable arguments
 # redis_url defaults to redis://127.0.0.1:6379
 # redis_identity defaults from redis_url (loopback:6379 -> <hostname>:6379)
 # redis_identity = "host-a.internal:6379"
 metrics_addr = "127.0.0.1:9101"
 drain_timeout = "5s"
 boot_timeout = "20s"
-# work_dir = "/srv/pneumo/node-a"   # must exist; relative paths resolve against the Tower cwd
+# work_dir = "/srv/pneumo/node-a"   # real process cwd; must exist; relative resolves against Tower cwd
+# user = "nodea"                    # run node process as this user/group (Tower must be root)
+# group = "nodea"                   # optional; defaults to user's primary group
 # [env]                             # node-specific environment overrides
 # MODE = "prod"
 # TRACE = "1"
@@ -360,8 +398,8 @@ node = "host-a"
 - Across machines/realms, add `[[peers]]` with `node_id` and the peer's reachable `redis_url`; each file declares local actors and remote declarations used as dependency aliases. `node` values refer to the `node_id` alias of the owning runtime.
 - Route hints on cross-realm envelopes carry only foreign realm URLs; the receiver recomputes the hash, rejects mismatches, and interns valid routes into its append-only table.
 - `[actor.params]` is passed to the actor factory without interpretation.
-- `work_dir` and `[env]` configure node-scoped context exposed to actor factories as `actor.BuildContext.WorkDir` (absolute, validated directory) and `actor.BuildContext.Env` (effective map with the Tower process environment plus node overrides). Nodes share one Tower process, so these values do not call `os.Chdir` or mutate process-wide env; they are the node's context for path resolution and configuration.
-- Ad-hoc requests and persistent policy can override `work_dir`/`env` (`pneumo up --workdir --env`, `pneumo node enable --workdir --env`, or host `[[node]]` `work_dir`/`env` fields).
+- `work_dir` and `[env]` configure the node process itself (`cmd.Dir` and `cmd.Env`); actor factories see the effective values in `actor.BuildContext.WorkDir` (absolute, validated directory) and `actor.BuildContext.Env` (environment snapshot including Tower-injected `PNEUMO_*` variables).
+- Ad-hoc requests and persistent policy can override `work_dir`/`env`/`user`/`group` (`pneumo up --workdir --env --user --group`, `pneumo node enable ...`, or host `[[node]]` fields).
 - The actor name `__tower` is reserved for the Tower system actor.
 
 ### Tower host config
@@ -381,6 +419,8 @@ backoff = "1s"
 max_backoff = "60s"
 work_dir = "/srv/pneumo/node-b" # optional override over node TOML
 env = { MODE = "prod", DEBUG = "0" }  # optional env overrides over node TOML (inline table)
+user = "nodeb"                  # optional process user/group overrides
+group = "nodeb"
 ```
 
 The host endpoint (`redis_url`/`redis_identity`) always wins: a node config cannot point its runtime at another Redis or choose another advertised realm identity.
@@ -392,8 +432,8 @@ make test
 # equivalent to: go test -race ./...
 ```
 
-Coverage includes: unbounded FIFO mailbox, numeric ActorRef, multiple names per actor, Monitor/DOWN, Ask timeout, panic isolation, supervisor strategies and escalation, multiple independent root applications, Redis Pub/Sub delivery, realm identity/hash canonicalization, per-pair publish queues, node alias directory, cross-realm routing and route hints, remote registry lookup, full-state DirectoryActor discovery, Tower-authoritative policy/ad-hoc node launch and stop, node failure detection and restart, exponential backoff and stability-window reset, crash_loop limit, stop canceling pending restarts, persistent enable/disable and workdir/env policy across Tower restarts, ad-hoc workdir/env overrides, actor-initiated management via Ask, duplicate-launch rejection, Tower control messages, and the distributed PoC using two independent miniredis realms.
+Coverage includes: unbounded FIFO mailbox, numeric ActorRef, multiple names per actor, Monitor/DOWN, Ask timeout, panic isolation, supervisor strategies and escalation, multiple independent root applications, Redis Pub/Sub delivery, realm identity/hash canonicalization, per-pair publish queues, node alias directory, cross-realm routing and route hints, remote registry lookup, full-state DirectoryActor discovery, Tower-authoritative executable node launch/stop, real OS process supervision and exit detection, node restart/death with new process and `node_instance_id`, exponential backoff and stability-window reset, crash_loop limit, stop canceling pending restarts, persistent enable/disable/restart and workdir/env/user policy across Tower restarts, ad-hoc overrides, credential resolution/root-required check, actor-initiated management via Ask, duplicate-launch rejection, Tower control messages, and the distributed PoC using two independent miniredis realms.
 
 ## Out of scope for v0
 
-Per-actor access control for management, distributed/replicated registry, runtime backpressure, delivery guarantees, persistence/replay, cross-node supervision/shutdown, hot code upgrade, HTTP/ASGI, and external brokers other than Redis.
+Per-actor access control for management, distributed/replicated registry, runtime backpressure, delivery guarantees, persistence/replay, cross-node actor supervision/shutdown, hot code upgrade, HTTP/ASGI, and external brokers other than Redis.

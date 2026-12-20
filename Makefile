@@ -2,6 +2,7 @@ GO ?= go
 PROTOC ?= protoc
 BIN := bin
 CLI := $(BIN)/pneumo
+NODE_BIN := $(BIN)/pipeline-node
 
 .PHONY: proto build test run-monolith run-node-a run-node-b tree clean
 
@@ -16,6 +17,7 @@ proto:
 
 build:
 	$(GO) build -o $(CLI) ./cmd/pneumo
+	$(GO) build -o $(NODE_BIN) ./examples/pipeline/cmd/node
 
 test:
 	$(GO) test -race ./...

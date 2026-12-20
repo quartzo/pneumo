@@ -30,6 +30,8 @@ type StartNodeRequest struct {
 	// Optional per-launch overrides over the node TOML work_dir / [env].
 	WorkDir       string            `protobuf:"bytes,3,opt,name=work_dir,json=workDir,proto3" json:"work_dir,omitempty"`
 	Env           map[string]string `protobuf:"bytes,4,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	User          string            `protobuf:"bytes,5,opt,name=user,proto3" json:"user,omitempty"`
+	Group         string            `protobuf:"bytes,6,opt,name=group,proto3" json:"group,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -90,6 +92,20 @@ func (x *StartNodeRequest) GetEnv() map[string]string {
 		return x.Env
 	}
 	return nil
+}
+
+func (x *StartNodeRequest) GetUser() string {
+	if x != nil {
+		return x.User
+	}
+	return ""
+}
+
+func (x *StartNodeRequest) GetGroup() string {
+	if x != nil {
+		return x.Group
+	}
+	return ""
 }
 
 type StartNodeResponse struct {
@@ -271,6 +287,8 @@ type EnableNodeRequest struct {
 	// Optional persistent launch overrides over the node TOML work_dir / [env].
 	WorkDir       string            `protobuf:"bytes,9,opt,name=work_dir,json=workDir,proto3" json:"work_dir,omitempty"`
 	Env           map[string]string `protobuf:"bytes,10,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	User          string            `protobuf:"bytes,11,opt,name=user,proto3" json:"user,omitempty"`
+	Group         string            `protobuf:"bytes,12,opt,name=group,proto3" json:"group,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -373,6 +391,20 @@ func (x *EnableNodeRequest) GetEnv() map[string]string {
 		return x.Env
 	}
 	return nil
+}
+
+func (x *EnableNodeRequest) GetUser() string {
+	if x != nil {
+		return x.User
+	}
+	return ""
+}
+
+func (x *EnableNodeRequest) GetGroup() string {
+	if x != nil {
+		return x.Group
+	}
+	return ""
 }
 
 type DisableNodeRequest struct {
@@ -695,13 +727,15 @@ var File_nodecontrol_proto protoreflect.FileDescriptor
 
 const file_nodecontrol_proto_rawDesc = "" +
 	"\n" +
-	"\x11nodecontrol.proto\x12\x15pneumo.nodecontrol.v1\"\xe3\x01\n" +
+	"\x11nodecontrol.proto\x12\x15pneumo.nodecontrol.v1\"\x8d\x02\n" +
 	"\x10StartNodeRequest\x12\x1f\n" +
 	"\vconfig_toml\x18\x01 \x01(\tR\n" +
 	"configToml\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12\x19\n" +
 	"\bwork_dir\x18\x03 \x01(\tR\aworkDir\x12B\n" +
-	"\x03env\x18\x04 \x03(\v20.pneumo.nodecontrol.v1.StartNodeRequest.EnvEntryR\x03env\x1a6\n" +
+	"\x03env\x18\x04 \x03(\v20.pneumo.nodecontrol.v1.StartNodeRequest.EnvEntryR\x03env\x12\x12\n" +
+	"\x04user\x18\x05 \x01(\tR\x04user\x12\x14\n" +
+	"\x05group\x18\x06 \x01(\tR\x05group\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"w\n" +
@@ -714,7 +748,7 @@ const file_nodecontrol_proto_rawDesc = "" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\"8\n" +
 	"\x10StopNodeResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x14\n" +
-	"\x05error\x18\x02 \x01(\tR\x05error\"\xa1\x03\n" +
+	"\x05error\x18\x02 \x01(\tR\x05error\"\xcb\x03\n" +
 	"\x11EnableNodeRequest\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vconfig_toml\x18\x02 \x01(\tR\n" +
@@ -728,7 +762,9 @@ const file_nodecontrol_proto_rawDesc = "" +
 	"\x0emax_backoff_ms\x18\b \x01(\x03R\fmaxBackoffMs\x12\x19\n" +
 	"\bwork_dir\x18\t \x01(\tR\aworkDir\x12C\n" +
 	"\x03env\x18\n" +
-	" \x03(\v21.pneumo.nodecontrol.v1.EnableNodeRequest.EnvEntryR\x03env\x1a6\n" +
+	" \x03(\v21.pneumo.nodecontrol.v1.EnableNodeRequest.EnvEntryR\x03env\x12\x12\n" +
+	"\x04user\x18\v \x01(\tR\x04user\x12\x14\n" +
+	"\x05group\x18\f \x01(\tR\x05group\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"H\n" +
